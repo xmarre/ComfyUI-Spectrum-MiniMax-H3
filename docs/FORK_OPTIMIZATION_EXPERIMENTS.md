@@ -1,8 +1,8 @@
 # Forecast-path validation and streamed FinalLayer chunk settings
 
-This branch/PR deliberately contains **only** the optional streamed FinalLayer
-chunk budget and the exact-weight identity/latest hold fast path. Prompt authoring
-is reviewed independently on a separate feature branch.
+Exact-weight identity/latest holds avoid redundant FP32 accumulation when the
+retained and output dtypes match. The optional streamed FinalLayer chunk budget
+controls the hidden workspace and slab size for audited CPU-history projection.
 
 ## Compatibility and numerical invariants
 
@@ -10,6 +10,9 @@ is reviewed independently on a separate feature branch.
   remain unchanged.
 - Single-anchor segments with exactly one nonzero weight equal to 1.0, and with
   matching history/output dtypes, copy directly to the requested destination.
+- Numerical equality is the contract, not bitwise identity: direct copy preserves
+  negative zero, whereas zero-initialized FP32 accumulation can produce positive
+  zero. Finite nonzero values retain their numerical values.
 - Weighted segments and dtype conversions continue through the prior FP32
   accumulation order. Row reordering and CPU-history to CUDA output are covered
   by regression tests for FP16, BF16 and FP32.
@@ -31,7 +34,7 @@ The variable affects only the audited CPU-history streamed FinalLayer path, not
 the forecast scheduler, GPU-resident history, unrecognized FinalLayer fallbacks,
 or any entire-model execution. It is read once at module import/startup.
 
-## Matched CUDA acceptance benchmark (required before merging)
+## Matched CUDA benchmark procedure
 
 **No production GPU speed or quality results are claimed by these CPU-only tests.**
 Use the same model weights, ComfyUI revision, MiniMax H3 native workflow,
@@ -54,10 +57,10 @@ for each run.
    decoded video/audio for regressions. Report the measured timings and peaks
    without assuming that larger chunks are necessarily faster.
 
-| Chunk | Head latency, synchronized ms | End-to-end sampler s | Peak CUDA MiB | Actual NFE | Forecast NFE | Output regression |
+| Chunk | Head latency, synchronized ms | End-to-end sampler s | Peak CUDA MiB | Actual NFE | Forecast NFE | Fallback count | Output regression |
 |---|---|---|---|---|---|---|
-| 16 MiB | pending CUDA run | pending | pending | pending | pending | pending |
-| 64 MiB | pending CUDA run | pending | pending | pending | pending | pending |
+| 16 MiB | pending CUDA run | pending | pending | pending | pending | pending | pending |
+| 64 MiB | pending CUDA run | pending | pending | pending | pending | pending | pending |
 
-The existing CI is CPU-only, so CUDA parity and GPU benchmark measurements
-must be supplied from a CUDA runner/workstation separately.
+CPU-only test runs do not establish CUDA parity or GPU performance. Use a
+CUDA-equipped workstation or runner for those measurements.

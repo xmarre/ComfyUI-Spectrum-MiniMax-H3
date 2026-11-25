@@ -133,3 +133,15 @@ def test_weighted_two_anchor_results_unchanged(dtype, target_device):
     )
     assert torch.equal(result, expected)
     assert forecaster.last_prediction_max_fp32_elements > 0
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_exact_hold_preserves_signed_zero_numerical_contract(dtype, target_device):
+    _supported(dtype, target_device)
+    source = torch.tensor([[[-0.0, 0.0, -1.0, 1.0]]], dtype=dtype, device=target_device)
+    forecaster = _forecaster("system_ram")
+    forecaster.update(0.0, source)
+    actual = forecaster.predict_one_point_hold(rows=[0], device=target_device, dtype=dtype)
+    expected = _legacy_weighted_segment([source], [0], 0, 1, [1.0], dtype, target_device)
+    assert torch.equal(actual, expected)
+    assert torch.equal(torch.signbit(actual), torch.signbit(source))

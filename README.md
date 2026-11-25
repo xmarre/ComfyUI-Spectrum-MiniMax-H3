@@ -1,7 +1,5 @@
 # ComfyUI Spectrum MiniMax H3
 
-> **Forecast optimization proposal (PR #125):** Optional 16/32/64/128 MiB streamed FinalLayer chunks (16 MiB default) and exact-copy identity/latest holds. [Validation and benchmarks](docs/FORK_OPTIMIZATION_EXPERIMENTS.md). No GPU speedup is claimed without matched measurements.
-
 A native ComfyUI MiniMax H3 implementation of **Spectrum**, the training-free spectral diffusion feature forecasting method introduced by **Jiaqi Han, Juntong Shi, Puheng Li, Haotian Ye, Qiushan Guo, and Stefano Ermon** in [*Adaptive Spectral Feature Forecasting for Diffusion Sampling Acceleration*](https://arxiv.org/abs/2603.01623).
 
 **Original Spectrum:** [Paper](https://arxiv.org/abs/2603.01623) · [Project page](https://hanjq17.github.io/Spectrum/) · [Official implementation](https://github.com/hanjq17/Spectrum)
@@ -13,6 +11,10 @@ The core forecasting approach comes from Spectrum: denoiser features are treated
 Spectrum reduces the number of expensive H3 transformer evaluations during sampling. Actual steps run native MiniMax H3 and retain the packed target hidden state after the final transformer block. Forecast steps predict that state from previous actual anchors, skip the H3 transformer blocks for that step, and continue through the native output/sampler path.
 
 Spectrum is an **approximate accelerator**. Forecasted steps change the denoising trajectory, so output can differ from native H3 even with the same seed and workflow.
+
+## Forecast memory tuning
+
+The audited CPU-history streamed FinalLayer uses a 16 MiB hidden-slab budget by default. Set `SPECTRUM_H3_FORECAST_HEAD_CHUNK_MIB` to 32, 64 or 128 before starting ComfyUI to experiment with larger slabs. Exact same-dtype single-anchor holds copy retained features directly; weighted forecasts retain FP32 accumulation. See [configuration and benchmark procedure](docs/FORK_OPTIMIZATION_EXPERIMENTS.md) for scope and validation.
 
 ## Recent releases
 
