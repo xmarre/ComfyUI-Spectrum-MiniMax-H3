@@ -1,3 +1,14 @@
+# Unreleased — forecasts on the history device
+
+With `history_storage=vram`, a forecast is now assembled on the GPU.
+Previously every retained anchor was transferred to system RAM as FP32, combined on the CPU, and the result was transferred back in slabs. The transfer time grew with each retained anchor.
+
+- `history_storage=system_ram` keeps the previous path and its low VRAM use.
+- With `vram`, a forecast temporarily needs VRAM for one additional BF16 target feature. The history itself holds up to `max_history` of them.
+- The forecast weights and the FP32 accumulation are unchanged. CPU and GPU can round the last bit of a BF16 value differently.
+
+---
+
 # Spectrum MiniMax H3 v0.2.30
 
 v0.2.30 restores Spectrum's native MiniMax H3 forecast-output compatibility with recent ComfyUI revisions. This release contains the three post-v0.2.29 changes (#126, #127, #129); the underlying forecaster, sampling equations and forecast scheduling are unchanged.

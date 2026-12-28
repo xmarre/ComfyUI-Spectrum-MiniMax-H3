@@ -4,9 +4,13 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from torch._subclasses.fake_tensor import FakeTensorMode
+from torch.utils._python_dispatch import TorchDispatchMode
+from torch.utils._pytree import tree_leaves
 
 import comfyui_spectrum_h3.backend_history as backend_history
 import comfyui_spectrum_h3.minimax_h3 as minimax_h3
+from comfyui_spectrum_h3.forecast import HistoryWeightForecaster
 
 
 class _RowLocalFinalLayer(torch.nn.Module):
@@ -304,6 +308,107 @@ def test_streaming_identity_gate_rejects_foreign_final_layer(monkeypatch):
     ) == torch.device("cuda:0")
 
 
+@pytest.mark.parametrize("history_device", [None, "cpu", "cuda:1", "cuda:0"])
+def test_forecast_is_assembled_next_to_a_history_on_the_model_device(
+    monkeypatch,
+    history_device,
+):
+    module = SimpleNamespace(FinalLayer=_RowLocalFinalLayer)
+    monkeypatch.setattr(minimax_h3, "_native_module", lambda inner: module)
+    inner = SimpleNamespace(hidden_size=4, final_layer=_RowLocalFinalLayer())
+    selected = minimax_h3._forecast_prediction_device(
+        inner,
+        torch.device("cuda:0"),
+        None if history_device is None else torch.device(history_device),
+    )
+    assert selected == torch.device("cuda:0" if history_device == "cuda:0" else "cpu")
+
+
+class _DeviceRecorder(TorchDispatchMode):
+    """Collect the devices of all tensors that operators produce."""
+
+    def __init__(self):
+        super().__init__()
+        self.devices = set()
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        result = func(*args, **(kwargs or {}))
+        for value in tree_leaves(result):
+            if torch.is_tensor(value) and value.numel() > 64:
+                self.devices.add(value.device.type)
+        return result
+
+
+@pytest.mark.skipif(
+    not torch.backends.cuda.is_built(),
+    reason="fake CUDA tensors need a CUDA build of PyTorch",
+)
+@pytest.mark.parametrize("history_storage", ["system_ram", "vram"])
+def test_forecast_crosses_the_bus_only_for_a_history_in_system_ram(
+    monkeypatch,
+    history_storage,
+):
+    # Fake tensors carry the CUDA device through every operator without a GPU.
+    hidden, audio_rows, video_rows = 16, 5, 40
+    module = SimpleNamespace(
+        FinalLayer=_RowLocalFinalLayer,
+        unpatchify_video=lambda value, *args: value.reshape(1, 1, video_rows, hidden, 1),
+        unpack_audio=lambda value: value,
+    )
+    monkeypatch.setattr(minimax_h3, "_native_module", lambda inner: module)
+    monkeypatch.setattr(minimax_h3, "_FORECAST_HEAD_CHUNK_BYTES", hidden * 2 * 8)
+    inner = SimpleNamespace(
+        hidden_size=hidden,
+        final_layer=_RowLocalFinalLayer(),
+        patch_size=(1, 1, 1),
+        latents_dim=1,
+        audio_patch_proj=None,
+        video_patch_proj=None,
+    )
+    layout = SimpleNamespace(
+        segments=((0, audio_rows, "audio"), (audio_rows, audio_rows + video_rows, "video")),
+        seq_len=audio_rows + video_rows,
+    )
+    cuda = torch.device("cuda:0")
+    with FakeTensorMode():
+        forecaster = HistoryWeightForecaster(degree=1, history_storage=history_storage)
+        for coordinate in (1.0, 0.9, 0.8):
+            forecaster.update(
+                coordinate,
+                torch.empty(1, audio_rows + video_rows, hidden, device=cuda, dtype=torch.bfloat16),
+            )
+        state = minimax_h3._OutputState(
+            layout=layout,
+            t_emb=torch.empty(1, 4, device=cuda),
+            video_timestep_row=1,
+            audio_timestep_row=0,
+            sigma_v=0.5,
+            sample_sigmas=None,
+            shift_v=1.0,
+            shift_a=1.0,
+            original_video_shape=(video_rows, hidden, 1),
+            padded_video_shape=(video_rows, hidden, 1),
+        )
+        weights = [0.25, 0.25, 0.5]
+        with _DeviceRecorder() as recorder:
+            predicted = forecaster.predict_with_segment_weights(
+                ((0, audio_rows + video_rows, SimpleNamespace(ndim=1, numel=lambda: 3, tolist=lambda: weights)),),
+                device=minimax_h3._forecast_prediction_device(inner, cuda, forecaster.history_device),
+                dtype=torch.bfloat16,
+            )
+            video, audio = minimax_h3._execute_forecast(
+                inner,
+                predicted,
+                state,
+                torch.empty(1, 1, video_rows, hidden, 1, device=cuda),
+                torch.empty(1, audio_rows, hidden, device=cuda),
+            )
+    assert video.device == audio.device == cuda
+    assert recorder.devices == ({"cuda"} if history_storage == "vram" else {"cpu", "cuda"})
+    # both assemble the output from slabs
+    assert inner.final_layer.calls > 2
+
+
 def test_h3_optimizations_contract_is_source_gated(monkeypatch):
     layer = _H3OptimizationsCompatibleFinalLayer()
     module = SimpleNamespace(FinalLayer=_RowLocalFinalLayer)
@@ -382,6 +487,7 @@ def test_state_conditioned_reconstruction_failure_falls_back_to_actual(
             self.active_stage_index = 0
             self.last_prediction_chunk_count = 1
             self.prediction_history_length = 2
+            self.prediction_history_device = torch.device("cpu")
             self.fallback_reason = None
 
         def begin_model_call(self, *args, **kwargs):
@@ -423,7 +529,7 @@ def test_state_conditioned_reconstruction_failure_falls_back_to_actual(
     monkeypatch.setattr(
         minimax_h3,
         "_forecast_prediction_device",
-        lambda inner, device: device,
+        lambda inner, device, history_device: device,
     )
     monkeypatch.setattr(
         minimax_h3,

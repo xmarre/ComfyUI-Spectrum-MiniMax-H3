@@ -580,7 +580,9 @@ Multi-GPU parallel sampling remains native because distributed forecast-row tran
 
 `history_storage` controls the bounded causal forecast history. `offline_archive_storage` controls replay anchors when offline replay is enabled.
 
-Use `system_ram` for both unless you have a specific reason to keep history in VRAM. Large H3 hidden histories can consume multiple GiB at high resolution/duration.
+Use `system_ram` for both unless you have VRAM to spare. Large H3 hidden histories can consume multiple GiB at high resolution/duration.
+
+With `vram`, forecasts are also computed on the GPU, and no history crosses the PCIe bus. With `system_ram`, every forecast combines the retained anchors on the CPU, so its time grows with resolution, duration and the number of anchors.
 
 Core post-run ordering is:
 
