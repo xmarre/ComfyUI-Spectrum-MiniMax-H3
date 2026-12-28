@@ -201,6 +201,12 @@ The same production run confirmed direct VDN API-v3 and Flow mixed-grid routing 
 
 Existing sampler equations, PECE/SEEDS/SA-Solver ownership, Continuum prefix semantics, external-patch exactness rules, generic correction, offline replay policy and the v0.2.25 Comfy Compiler compatibility boundary are unchanged outside numerical-backend history qualification.
 
+## Unreleased — model-aware profile of INT8 weights
+
+The model-aware profile samples 4,096 values of each patched base weight.
+For INT8 weights, including ConvRot, it now dequantizes only the sampled rotation groups instead of the complete weight.
+This shortens the first prompt after a LoRA change on INT8 checkpoints. Forecast decisions keep the same inputs up to floating-point rounding of the sampled values.
+
 ---
 
 Previous release notes through v0.2.25 are preserved verbatim in `docs/RELEASE_NOTES_v0.2.25_AND_EARLIER.md`.

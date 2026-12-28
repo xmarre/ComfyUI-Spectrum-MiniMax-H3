@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import math
 import threading
@@ -484,15 +485,58 @@ def _profile_cache_key(model_patcher: Any, inner: Any) -> tuple[Any, ...]:
     )
 
 
+def _sample_int8_weight(weight: Any, stride: int, limit: int) -> torch.Tensor | None:
+    """Return ``weight.view(-1)[::stride][:limit]`` of an INT8 weight without materializing it.
+
+    Any view of a quantized tensor dequantizes the complete weight. An element depends only on
+    its row scale and, for ConvRot, on the rotation group that contains it, so dequantizing those
+    groups gives the same values up to the rounding of the rotation product.
+    """
+    if getattr(weight, "_layout_cls", None) != "TensorWiseINT8Layout":
+        return None
+    qdata = getattr(weight, "_qdata", None)
+    params = getattr(weight, "_params", None)
+    scale = getattr(params, "scale", None)
+    if (
+        not torch.is_tensor(qdata)
+        or not torch.is_tensor(scale)
+        or qdata.ndim != 2
+        or tuple(qdata.shape) != tuple(weight.shape)
+        or getattr(params, "transposed", False)
+        or getattr(params, "tiled", False)
+    ):
+        return None
+    rows, columns = (int(v) for v in qdata.shape)
+    if scale.numel() != 1 and tuple(scale.shape) != (rows, 1):
+        return None
+    group = int(params.convrot_groupsize) if getattr(params, "convrot", False) else 1
+    if group < 1 or columns % group:
+        return None
+    index = torch.arange(0, rows * columns, stride, device=qdata.device)[:limit]
+    row = index // columns
+    column = index % columns
+    position = column % group
+    first = column - position
+    codes = qdata[row.unsqueeze(1), first.unsqueeze(1) + torch.arange(group, device=qdata.device)]
+    part = dataclasses.replace(
+        params,
+        scale=scale if scale.numel() == 1 else scale[row.to(scale.device)],
+        orig_shape=(int(row.numel()), group),
+    )
+    values = weight.layout_cls.dequantize(codes, part)
+    return values.gather(1, position.unsqueeze(1)).squeeze(1)
+
+
 def _sample_tensor_rms(value: Any, *, limit: int = _BASE_SAMPLE_ELEMENTS) -> tuple[float | None, int]:
     if not torch.is_tensor(value) or not value.dtype.is_floating_point or value.device.type == "meta":
         return None, 0
     detached = value.detach()
     if not detached.is_contiguous() or detached.numel() == 0:
         return None, 0
-    flat = detached.view(-1)
-    stride = max(1, flat.numel() // max(1, int(limit)))
-    sample = flat[::stride][:limit]
+    stride = max(1, detached.numel() // max(1, int(limit)))
+    sample = _sample_int8_weight(detached, stride, limit)
+    if sample is None:
+        sample = detached.view(-1)[::stride][:limit]
     try:
         rms = float(torch.sqrt(torch.mean(sample.to(torch.float32).square())).item())
     except (RuntimeError, TypeError):
