@@ -605,6 +605,12 @@ def _execute_actual(
     except Exception:
         actual_target = None
         raise
+    finally:
+        # The final capture closes over local_options, which owns this private
+        # replacement table. Break the cycle before the next model call.
+        dit_replacements.pop(("double_block", last_index), None)
+        if runtime.active_state_conditioned_residual and first_index != last_index:
+            dit_replacements.pop(("double_block", first_index), None)
     if not observed:
         raise RuntimeError("native MiniMax H3 final transformer block was not executed")
     if residual_probe is not None and actual_target is not None:

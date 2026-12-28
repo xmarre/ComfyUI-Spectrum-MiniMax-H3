@@ -204,3 +204,9 @@ Existing sampler equations, PECE/SEEDS/SA-Solver ownership, Continuum prefix sem
 ---
 
 Previous release notes through v0.2.25 are preserved verbatim in `docs/RELEASE_NOTES_v0.2.25_AND_EARLIER.md`.
+
+## Unreleased — actual forward lifetime
+
+Spectrum removes its private block callbacks when an actual forward returns or raises.
+This releases callback-owned model inputs without waiting for cyclic garbage collection.
+The caller's replacement table and forecast decisions are unchanged.
