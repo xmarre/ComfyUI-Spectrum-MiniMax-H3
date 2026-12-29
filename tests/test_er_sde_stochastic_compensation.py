@@ -15,6 +15,7 @@ from comfyui_spectrum_h3.er_sde_stochastic import (
     ERSDEStepDescriptor,
     ERSDEStochasticTracker,
     ERSDETrackingError,
+    function_node_ast_digest,
 )
 from comfyui_spectrum_h3.runtime import OfflineReplayAbort, SpectrumH3Runtime
 from comfyui_spectrum_h3.refdelta_interop import RefDeltaInteropBridge
@@ -252,8 +253,8 @@ def test_second_noise_interval_before_consumption_fails_without_overwriting_q():
     tracker.clear()
 
 
-def _native_er_sde_function():
-    comfyui_path = os.environ.get("COMFYUI_PATH")
+def _native_er_sde_function(comfyui_path=None, *, expected_digest=None):
+    comfyui_path = comfyui_path or os.environ.get("COMFYUI_PATH")
     if not comfyui_path:
         pytest.skip("COMFYUI_PATH is required for the synthetic native ER-SDE test")
     source_path = Path(comfyui_path) / "comfy/k_diffusion/sampling.py"
@@ -263,6 +264,9 @@ def _native_er_sde_function():
         for node in module.body
         if isinstance(node, ast.FunctionDef) and node.name == "sample_er_sde"
     )
+    if expected_digest is not None:
+        assert function_node_ast_digest(function) == expected_digest
+        assert expected_digest in sampling_module.ER_SDE_NATIVE_FUNCTION_DIGESTS
     function = copy.deepcopy(function)
     function.decorator_list = []
     compiled = ast.fix_missing_locations(ast.Module(body=[function], type_ignores=[]))
@@ -279,8 +283,9 @@ def _native_er_sde_function():
     return namespace["sample_er_sde"]
 
 
-def _seeded_native_run(descriptor_factory=None):
-    native_er_sde = _native_er_sde_function()
+def _seeded_native_run(descriptor_factory=None, *, native_er_sde=None, max_stage=3):
+    if native_er_sde is None:
+        native_er_sde = _native_er_sde_function()
     model_sampling = SimpleNamespace(noise_scale=1.0)
     generator = torch.Generator(device="cpu").manual_seed(8675309)
     noise_draws = []
@@ -302,7 +307,7 @@ def _seeded_native_run(descriptor_factory=None):
             noise_sampler=base_noise_sampler,
             noise_scaler=lambda value: value**2,
             effective_s_noise=0.7,
-            max_stage=3,
+            max_stage=max_stage,
             debug=False,
             run_id=7,
         )
@@ -333,13 +338,36 @@ def _seeded_native_run(descriptor_factory=None):
         s_noise=0.7,
         noise_sampler=(tracker.noise_sampler if tracker is not None else base_noise_sampler),
         noise_scaler=(tracker.noise_scaler if tracker is not None else lambda value: value**2),
-        max_stage=3,
+        max_stage=max_stage,
     )
     if tracker is not None:
         assert not tracker.has_pending
         assert tracker.noise_calls == len(noise_draws)
         tracker.clear()
     return result, callbacks, noise_draws
+
+
+@pytest.mark.parametrize("max_stage", [1, 2, 3])
+def test_er_sde_tensor_release_preserves_seeded_trajectory(max_stage):
+    updated_path = os.environ.get("COMFYUI_ER_SDE_RELEASE_PATH")
+    if not updated_path:
+        pytest.skip("Requires paired native ER-SDE revisions")
+    original = _native_er_sde_function(
+        expected_digest=sampling_module.ER_SDE_NATIVE_FUNCTION_DIGEST,
+    )
+    updated = _native_er_sde_function(
+        updated_path,
+        expected_digest="2e476ec9d0750e3682ecac70c128ad1ee65ae73e61a9c05939cc8d98c105e063",
+    )
+
+    def mixed(step):
+        return _descriptor(step, mode="forecast" if step == 2 else "actual")
+
+    for descriptor in (None, mixed):
+        baseline = _seeded_native_run(descriptor, native_er_sde=original, max_stage=max_stage)
+        candidate = _seeded_native_run(descriptor, native_er_sde=updated, max_stage=max_stage)
+        assert len(candidate[1]) == 4 and len(candidate[2]) == 3
+        torch.testing.assert_close(candidate, baseline, rtol=0, atol=0)
 
 
 def test_all_actual_tracking_is_bitwise_identical_to_native_er_sde():

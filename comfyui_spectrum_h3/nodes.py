@@ -61,7 +61,10 @@ class SpectrumApplyMiniMaxH3:
                         "min": 1,
                         "max": 16,
                         "step": 1,
-                        "tooltip": "Polynomial degree. Values other than 1 disable bootstrap_first_forecast.",
+                        "tooltip": (
+                            "A fit needs degree + 1 compatible actual points after an attention policy "
+                            "change. Values other than 1 disable bootstrap_first_forecast."
+                        ),
                     },
                 ),
                 "ridge_lambda": ("FLOAT", {"default": 0.10, "min": 0.0, "max": 10.0, "step": 0.01}),
@@ -74,7 +77,10 @@ class SpectrumApplyMiniMaxH3:
                         "min": 0,
                         "max": 64,
                         "step": 1,
-                        "tooltip": "Initial native solver steps. Values above 1 disable bootstrap_first_forecast.",
+                        "tooltip": (
+                            "Initial native solver steps. Reducing warmup does not reduce the fit minimum. "
+                            "Values above 1 disable bootstrap_first_forecast."
+                        ),
                     },
                 ),
                 "tail_actual_steps": (

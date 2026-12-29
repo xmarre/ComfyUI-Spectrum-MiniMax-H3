@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from comfyui_spectrum_h3 import model_aware
 from comfyui_spectrum_h3.model_aware import (
     AnchorEvidence,
     ModelAwareController,
@@ -429,3 +430,61 @@ def test_controller_snapshot_restore_preserves_live_generic_state():
     assert restored.video_correction_gain == pytest.approx(
         expected.video_correction_gain
     )
+
+
+def _int8_weight(rows, columns, *, convrot, per_row=True, dtype=torch.bfloat16):
+    tensor = pytest.importorskip("comfy_kitchen.tensor")
+    int8 = pytest.importorskip("comfy_kitchen.tensor.int8")
+    generator = torch.Generator().manual_seed(rows * columns)
+    params = int8.TensorWiseINT8Layout.Params(
+        scale=torch.rand(rows, 1, generator=generator) * 0.01 if per_row else torch.tensor(0.01),
+        orig_dtype=dtype,
+        orig_shape=(rows, columns),
+        convrot=convrot,
+    )
+    codes = torch.randint(-127, 128, (rows, columns), dtype=torch.int8, generator=generator)
+    return tensor.QuantizedTensor(codes, "TensorWiseINT8Layout", params)
+
+
+@pytest.mark.parametrize(
+    ("rows", "columns", "convrot", "per_row", "dtype"),
+    [
+        (640, 1024, True, True, torch.bfloat16),
+        (3, 256, True, True, torch.float32),
+        (300, 77, False, True, torch.bfloat16),
+        (300, 77, False, False, torch.float16),
+    ],
+)
+def test_int8_weight_sample_equals_sample_of_dequantized_weight(rows, columns, convrot, per_row, dtype):
+    weight = _int8_weight(rows, columns, convrot=convrot, per_row=per_row, dtype=dtype)
+    stride = max(1, rows * columns // 4096)
+
+    sample = model_aware._sample_int8_weight(weight, stride, 4096)
+
+    assert sample is not None
+    expected = weight.dequantize().reshape(-1)[::stride][:4096]
+    assert sample.dtype == expected.dtype
+    assert torch.allclose(sample, expected, rtol=0.0, atol=1e-2 if dtype == torch.bfloat16 else 1e-3 if dtype == torch.float16 else 1e-5)
+    rms, samples = model_aware._sample_tensor_rms(weight)
+    expected_rms, expected_samples = model_aware._sample_tensor_rms(weight.dequantize())
+    assert samples == expected_samples
+    assert rms == pytest.approx(expected_rms, rel=1e-6)
+
+
+def test_int8_weight_sample_does_not_dequantize_the_complete_weight(monkeypatch):
+    weight = _int8_weight(2048, 1024, convrot=True)
+    layout = weight.layout_cls
+    dequantize = layout.dequantize.__func__
+    elements = []
+
+    def record(cls, qdata, params):
+        elements.append(qdata.numel())
+        return dequantize(cls, qdata, params)
+
+    monkeypatch.setattr(layout, "dequantize", classmethod(record))
+
+    rms, samples = model_aware._sample_tensor_rms(weight)
+
+    assert rms is not None
+    assert samples == 4096
+    assert elements == [4096 * 256]

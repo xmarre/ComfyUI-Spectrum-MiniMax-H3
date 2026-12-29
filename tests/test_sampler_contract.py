@@ -14,7 +14,7 @@ from comfyui_spectrum_h3.er_sde_stochastic import function_node_ast_digest
 from comfyui_spectrum_h3.sampling import (
     ER_SDE_DEFAULT_NOISE_SAMPLER_DIGEST,
     ER_SDE_KSAMPLER_SAMPLE_DIGEST,
-    ER_SDE_NATIVE_FUNCTION_DIGEST,
+    ER_SDE_NATIVE_FUNCTION_DIGESTS,
     SA_SOLVER_HELPER_DIGESTS,
     SA_SOLVER_NATIVE_FUNCTION_DIGESTS,
     SEEDS_NATIVE_FUNCTION_DIGESTS,
@@ -543,11 +543,17 @@ def test_native_er_sde_makes_one_model_call_per_outer_solver_iteration():
 
 def test_native_er_sde_math_sources_match_reviewed_compensation_contract():
     functions = _native_sampling_functions()
-    assert _ast_digest(functions["sample_er_sde"]) == ER_SDE_NATIVE_FUNCTION_DIGEST
+    assert _ast_digest(functions["sample_er_sde"]) in ER_SDE_NATIVE_FUNCTION_DIGESTS
     assert (
         _ast_digest(functions["default_noise_sampler"])
         == ER_SDE_DEFAULT_NOISE_SAMPLER_DIGEST
     )
+
+
+def test_er_sde_rejects_unreviewed_history_deletion():
+    function = copy.deepcopy(_native_sampling_functions()["sample_er_sde"])
+    function.body.insert(-1, ast.parse("del old_denoised_d").body[0])
+    assert _ast_digest(function) not in ER_SDE_NATIVE_FUNCTION_DIGESTS
 
 
 def test_official_ksampler_sample_satisfies_semantic_contract(tmp_path):

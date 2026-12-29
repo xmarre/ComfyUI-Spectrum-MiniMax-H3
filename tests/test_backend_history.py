@@ -275,3 +275,60 @@ def test_removed_provider_does_not_reuse_sparse_anchors():
     assert r.forecaster.history_length == 0
     assert r._step.mode == "actual"
     assert not r.stats.disabled
+
+
+@pytest.mark.parametrize(
+    "degree,warmup,window,edges,actuals,hint",
+    [
+        (4, 5, 2.0, (), 13, False),
+        (4, 5, 2.0, (5, 19), 15, True),
+        (4, 5, 2.0, (5, 6, 19), 16, True),
+        (4, 4, 2.0, (5, 6, 19), 16, True),
+        (2, 3, 2.5, (4, 5, 19), 13, False),
+    ],
+)
+def test_short_res_backend_refill(caplog, degree, warmup, window, edges, actuals, hint):
+    r = SpectrumH3Runtime(SpectrumH3Config(
+        degree=degree,
+        warmup_steps=warmup,
+        window_size=window,
+        bootstrap_first_forecast=False,
+        offline_smoothing_replay=False,
+    ))
+    sigmas = torch.linspace(1, 0, 21)
+    r.start_run(
+        sigmas, "sample_res_multistep", supported_sampler=True,
+        min_actual_steps_after_forecast=1, max_consecutive_forecasts=1,
+    )
+    caplog.set_level("INFO", logger="comfyui_spectrum_h3.runtime")
+    policy = Policy()
+    modes = []
+    for index, sigma in enumerate(sigmas[:-1]):
+        if index in edges:
+            policy.identity = f"route-{index}"
+        modes.append(call(r, policy, float(sigma), receipt=policy.identity))
+        if index in edges:
+            assert modes[-1]
+            assert r.forecaster.history_length == 1
+    assert sum(modes) == actuals
+    assert r.stats.backend_history_resets == len(edges)
+    messages = [m for m in caplog.messages if "compatible actual points" in m]
+    assert len(messages) == int(hint)
+    if hint:
+        assert "outer step 6/20 discarded 5" in messages[0]
+        assert "Degree 4 needs 5" in messages[0]
+
+
+def test_backend_refill_hint_is_scoped_to_short_runs(caplog):
+    r = SpectrumH3Runtime(SpectrumH3Config(
+        degree=4, warmup_steps=5, bootstrap_first_forecast=False,
+        offline_smoothing_replay=False,
+    ))
+    caplog.set_level("INFO", logger="comfyui_spectrum_h3.runtime")
+    for steps in (21, 20, 20):
+        caplog.clear()
+        run = r.start_run(torch.linspace(1, 0, steps + 1), "euler", supported_sampler=True)
+        call(r, Policy("dense"), 1.0)
+        call(r, Policy("sparse"), 0.9, receipt="sparse")
+        assert ("compatible actual points" in caplog.text) == (steps == 20)
+        r.end_run(run)

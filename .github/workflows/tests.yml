@@ -66,6 +66,17 @@ jobs:
           ref: ${{ matrix.comfy_ref }}
           path: ComfyUI
 
+      - name: Check out the ER-SDE temporary release for paired trajectory tests
+        if: matrix.comfy_ref == '989d93d0d968e704c589ce0146bb18c77f6b50cc'
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          repository: Comfy-Org/ComfyUI
+          ref: 6fe8a34635f29664a0e2b12cc135c4426fe24dda
+          path: ERSDERelease
+          sparse-checkout: comfy/k_diffusion/sampling.py
+          sparse-checkout-cone-mode: false
+
       - name: Check out reviewed RefDelta interop
         uses: actions/checkout@v4
         with:
@@ -207,6 +218,7 @@ jobs:
 
       - name: Run focused external compatibility suites
         env:
+          COMFYUI_ER_SDE_RELEASE_PATH: ${{ matrix.comfy_ref == '989d93d0d968e704c589ce0146bb18c77f6b50cc' && format('{0}/ERSDERelease', github.workspace) || '' }}
           COMFYUI_PATH: ${{ github.workspace }}/ComfyUI
           PYTHONPATH: ${{ github.workspace }}/ComfyUI:${{ github.workspace }}/RefDeltaSolver:${{ github.workspace }}/UntwistRoPE:${{ github.workspace }}/FlowRegenerate
         run: |
@@ -223,7 +235,9 @@ jobs:
             tests/test_model_aware.py \
             tests/test_native_equivalence.py \
             tests/test_er_sde_stochastic_compensation.py \
-            tests/test_sa_solver_state_conditioning.py
+            tests/test_sa_solver_state_conditioning.py \
+            tests/test_identity_hold_fastpath.py \
+            tests/test_forecast_head_budget.py
 
       - name: Run tests against native MiniMax H3
         env:

@@ -3,6 +3,7 @@ from __future__ import annotations
 import importlib
 import inspect
 import logging
+import os
 import time
 from dataclasses import dataclass
 from typing import Any
@@ -21,7 +22,28 @@ LOG = logging.getLogger(__name__)
 
 _STATE_BASIS_CHUNK_BYTES = 16 * 1024 * 1024
 _SANITIZE_CHUNK_BYTES = 16 * 1024 * 1024
-_FORECAST_HEAD_CHUNK_BYTES = 16 * 1024 * 1024
+def _forecast_head_chunk_budget_from_env(raw_value: str | None) -> int:
+    """Bound streamed FinalLayer chunks without changing the default workload."""
+    default = 16 * 1024 * 1024
+    if not raw_value:
+        return default
+    try:
+        mib = int(raw_value)
+    except (TypeError, ValueError):
+        mib = None
+    if mib not in (16, 32, 64, 128):
+        LOG.warning(
+            "Spectrum H3: invalid SPECTRUM_H3_FORECAST_HEAD_CHUNK_MIB=%r; "
+            "using the safe 16 MiB default", raw_value,
+        )
+        return default
+    return mib * 1024 * 1024
+
+
+# Loaded at process startup and used only by audited streamed FinalLayers.
+_FORECAST_HEAD_CHUNK_BYTES = _forecast_head_chunk_budget_from_env(
+    os.environ.get("SPECTRUM_H3_FORECAST_HEAD_CHUNK_MIB")
+)
 _H3_OPTIMIZATIONS_FINAL_LAYER_MODULE = "h3_optimizations.memory.final_layer"
 
 
@@ -605,6 +627,12 @@ def _execute_actual(
     except Exception:
         actual_target = None
         raise
+    finally:
+        # The final capture closes over local_options, which owns this private
+        # replacement table. Break the cycle before the next model call.
+        dit_replacements.pop(("double_block", last_index), None)
+        if runtime.active_state_conditioned_residual and first_index != last_index:
+            dit_replacements.pop(("double_block", first_index), None)
     if not observed:
         raise RuntimeError("native MiniMax H3 final transformer block was not executed")
     if residual_probe is not None and actual_target is not None:
@@ -778,8 +806,18 @@ def _final_layer_stream_supported(inner: Any) -> bool:
     return _final_layer_stream_kind(inner) is not None
 
 
-def _forecast_prediction_device(inner: Any, model_device: torch.device) -> torch.device:
-    """Keep complete forecasts on CPU only for audited slab-safe FinalLayers."""
+def _forecast_prediction_device(
+    inner: Any,
+    model_device: torch.device,
+    history_device: torch.device | None = None,
+) -> torch.device:
+    """Assemble forecasts where their history is, if the FinalLayer allows slabs.
+
+    A forecast reads every retained anchor completely. Assembling it on the other
+    side of the bus transfers each anchor in FP32 instead of one BF16/FP16 result.
+    """
+    if history_device is not None and history_device == model_device:
+        return model_device
     if model_device.type == "cuda" and _final_layer_stream_supported(inner):
         return torch.device("cpu")
     return model_device
@@ -865,22 +903,23 @@ def _slice_mod_selector(
     return selector
 
 
-def _prepare_exact_state_rows_cpu(
+def _prepare_exact_state_rows(
     inner: Any,
     video_x: torch.Tensor,
     audio_x: torch.Tensor,
+    device: torch.device,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Build exact H3 input rows in system RAM for streamed residual reconstruction."""
+    """Build exact H3 input rows next to the forecast for streamed residual reconstruction."""
     module = _native_module(inner)
     common_dit = importlib.import_module("comfy.ldm.common_dit")
-    video_cpu = video_x.detach().to(device="cpu", dtype=torch.float32).contiguous()
-    audio_cpu = audio_x.detach().to(device="cpu", dtype=torch.float32).contiguous()
-    padded_video = common_dit.pad_to_patch_size(video_cpu, tuple(inner.patch_size))
+    video = video_x.detach().to(device=device, dtype=torch.float32).contiguous()
+    audio = audio_x.detach().to(device=device, dtype=torch.float32).contiguous()
+    padded_video = common_dit.pad_to_patch_size(video, tuple(inner.patch_size))
     video_rows = module.patchify_video(
         padded_video,
         tuple(inner.patch_size),
     ).contiguous()
-    audio_rows = module.pack_audio(audio_cpu).contiguous()
+    audio_rows = module.pack_audio(audio).contiguous()
     if audio_rows.ndim != 2 or video_rows.ndim != 2:
         raise ValueError("native H3 patch helpers returned an unexpected row layout")
     return audio_rows, video_rows
@@ -920,7 +959,7 @@ def _project_cpu_forecast_stream(
     hidden_workspace: torch.Tensor | None = None,
     state_workspace: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Project one audited forecast stream without a full hidden device tensor."""
+    """Project one audited forecast stream in slabs, from system RAM or from the device."""
     rows = int(stream_rows)
     hidden = int(inner.hidden_size)
     if rows <= 0:
@@ -1063,7 +1102,7 @@ def _execute_forecast(
         raise RuntimeError("forecasted MiniMax H3 target feature has an invalid compact shape")
 
     stream_compat = None
-    if compact.device.type == "cpu" and video_x.device.type == "cuda":
+    if video_x.device.type == "cuda" and (compact.device.type == "cpu" or compact.device == video_x.device):
         stream_compat = _resolve_final_layer_stream_compat(inner, video_rows)
 
     if stream_compat is not None:
@@ -1071,10 +1110,11 @@ def _execute_forecast(
         state_audio_rows = None
         state_video_rows = None
         if float(state_embedding_scale) != 0.0:
-            state_audio_rows, state_video_rows = _prepare_exact_state_rows_cpu(
+            state_audio_rows, state_video_rows = _prepare_exact_state_rows(
                 inner,
                 video_x,
                 audio_x,
+                compact.device,
             )
             if (
                 int(state_audio_rows.shape[0]) != audio_rows
@@ -1276,6 +1316,7 @@ def diffusion_model_wrapper(
         residual_prediction_device = _forecast_prediction_device(
             inner,
             video_x.device,
+            runtime.prediction_history_device,
         )
         residual_probe = runtime.prepare_residual_probe(
             int(run_id),
@@ -1325,6 +1366,7 @@ def diffusion_model_wrapper(
     prediction_device = _forecast_prediction_device(
         inner,
         video_x.device,
+        runtime.prediction_history_device,
     )
     predicted = runtime.predict(
         int(run_id),
@@ -1451,7 +1493,7 @@ def diffusion_model_wrapper(
 
             forecast_path = (
                 "streamed"
-                if prediction_device.type == "cpu"
+                if _final_layer_stream_supported(inner)
                 else "monolithic"
             )
 

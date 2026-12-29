@@ -1,3 +1,14 @@
+# Unreleased — forecasts on the history device
+
+With `history_storage=vram`, a forecast is now assembled on the GPU.
+Previously every retained anchor was transferred to system RAM as FP32, combined on the CPU, and the result was transferred back in slabs. The transfer time grew with each retained anchor.
+
+- `history_storage=system_ram` keeps the previous path and its low VRAM use.
+- With `vram`, a forecast temporarily needs VRAM for one additional BF16 target feature. The history itself holds up to `max_history` of them.
+- The forecast weights and the FP32 accumulation are unchanged. CPU and GPU can round the last bit of a BF16 value differently.
+
+---
+
 # Spectrum MiniMax H3 v0.2.30
 
 v0.2.30 restores Spectrum's native MiniMax H3 forecast-output compatibility with recent ComfyUI revisions. This release contains the three post-v0.2.29 changes (#126, #127, #129); the underlying forecaster, sampling equations and forecast scheduling are unchanged.
@@ -201,6 +212,18 @@ The same production run confirmed direct VDN API-v3 and Flow mixed-grid routing 
 
 Existing sampler equations, PECE/SEEDS/SA-Solver ownership, Continuum prefix semantics, external-patch exactness rules, generic correction, offline replay policy and the v0.2.25 Comfy Compiler compatibility boundary are unchanged outside numerical-backend history qualification.
 
+## Unreleased — model-aware profile of INT8 weights
+
+The model-aware profile samples 4,096 values of each patched base weight.
+For INT8 weights, including ConvRot, it now dequantizes only the sampled rotation groups instead of the complete weight.
+This shortens the first prompt after a LoRA change on INT8 checkpoints. Forecast decisions keep the same inputs up to floating-point rounding of the sampled values.
+
 ---
 
 Previous release notes through v0.2.25 are preserved verbatim in `docs/RELEASE_NOTES_v0.2.25_AND_EARLIER.md`.
+
+## Unreleased — actual forward lifetime
+
+Spectrum removes its private block callbacks when an actual forward returns or raises.
+This releases callback-owned model inputs without waiting for cyclic garbage collection.
+The caller's replacement table and forecast decisions are unchanged.

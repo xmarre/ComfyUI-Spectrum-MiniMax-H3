@@ -12,6 +12,10 @@ Spectrum reduces the number of expensive H3 transformer evaluations during sampl
 
 Spectrum is an **approximate accelerator**. Forecasted steps change the denoising trajectory, so output can differ from native H3 even with the same seed and workflow.
 
+## Forecast memory tuning
+
+The audited CPU-history streamed FinalLayer uses a 16 MiB hidden-slab budget by default. Set `SPECTRUM_H3_FORECAST_HEAD_CHUNK_MIB` to 32, 64 or 128 before starting ComfyUI to experiment with larger slabs. Exact same-dtype single-anchor holds copy retained features directly; weighted forecasts retain FP32 accumulation. See [configuration and benchmark procedure](docs/FORK_OPTIMIZATION_EXPERIMENTS.md) for scope and validation.
+
 ## Recent releases
 
 ### v0.2.30 — Native layout and PDD output-head compatibility
@@ -426,6 +430,8 @@ Supported tau configuration is the native default or the exact reviewed closure 
 
 ### ER-SDE compatibility details
 
+Spectrum supports both reviewed native `sample_er_sde` implementations, including the [ComfyUI change that releases the stage-three temporary after its last use](https://github.com/Comfy-Org/ComfyUI/pull/18354). An unrecognized implementation runs through native ER-SDE without Spectrum acceleration. The sampler object, noise source and scaling function must also pass their compatibility checks.
+
 The v0.2.11 path keeps the exact native ER-SDE sampler implementation and RNG stream. Spectrum tracks the native stochastic increment only to maintain state ownership and replay compatibility; it does not disable or rescale ER-SDE noise.
 
 Custom/unreviewed `noise_sampler` or `noise_scaler` implementations fail closed to native behavior where their contract cannot be proven.
@@ -454,6 +460,21 @@ That is 11 actual evaluations and 9 forecasts. Fallbacks, model-aware scheduling
 Spectrum recognizes Core ComfyUI BSA from its live H3 block/attention chain, settings, layout, conditioning UUIDs and actual-call receipts. A changed or unavailable whole-file source digest does not disable forecasting. Live function code, defaults and numerical helper bindings contribute to history identity.
 
 The optional cold-to-primed history carry checks the active calibration recipe and exact post-cold tensor owners and bytes. A changed recipe takes an actual primed evaluation before rebuilding forecast history. Subsequent forecasting requires accepted receipts and stable route/calibration ownership. Debug preflight logs report `cold_carry_compatible`. Untwist and Flow use live wrapper structure rather than source-hash allowlists. Mixed-grid layout propagation is detected from the installed forwarding helper, preserving legacy carrier-layout semantics. Unknown wrapper structures and invalid receipts remain actual-only.
+
+### Short schedules with native BlockSparseAttention
+
+A dense-to-sparse switch changes the numerical backend. Spectrum discards incompatible history and runs the boundary evaluation exactly. A return to dense attention can cause another reset. The same reset invalidates an active offline smoothing archive, so replay can be skipped.
+
+`warmup_steps` protects the initial solver steps. An ordinary polynomial fit independently needs `degree + 1` compatible actual points in the same history lane. Degree 4 therefore needs five points even with warmup 4. A retained boundary evaluation can count as the first point. If calibration changes again, the fit may have to start over. On schedules of at most 20 outer steps with degree 4 or higher, Spectrum logs the first policy reset that discards active history.
+
+For a 20-step `res_multistep` run, compare these starting points with the same seed, dimensions and sampler settings. The Spectrum node defaults are degree 1, warmup 1 and window 2.0.
+
+| Goal | BSA start / end | Degree | Warmup | Window |
+|---|---|---:|---:|---:|
+| Keep early dense attention and shorten the refill | 0.15 / 0.95 | 2 | 3 | 2.5 |
+| Keep a degree-4 fit and allow sparse attention from the start | 0.00 / 0.95 | 4 | 5 | 2.0 |
+
+ComfyUI maps the percentages to sigma thresholds. Token limits, dense blocks and calibration can still affect routing. Starting sparse can affect early composition. Lowering the degree changes forecast values. Compare actual transformer calls, replay time, video and audio separately. Neither configuration guarantees a specific evaluation count or equivalent output.
 
 ## Model-aware modes
 
@@ -580,7 +601,9 @@ Multi-GPU parallel sampling remains native because distributed forecast-row tran
 
 `history_storage` controls the bounded causal forecast history. `offline_archive_storage` controls replay anchors when offline replay is enabled.
 
-Use `system_ram` for both unless you have a specific reason to keep history in VRAM. Large H3 hidden histories can consume multiple GiB at high resolution/duration.
+Use `system_ram` for both unless you have VRAM to spare. Large H3 hidden histories can consume multiple GiB at high resolution/duration.
+
+With `vram`, forecasts are also computed on the GPU, and no history crosses the PCIe bus. With `system_ram`, every forecast combines the retained anchors on the CPU, so its time grows with resolution, duration and the number of anchors.
 
 Core post-run ordering is:
 
