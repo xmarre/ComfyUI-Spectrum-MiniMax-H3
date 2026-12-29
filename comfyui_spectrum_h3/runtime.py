@@ -276,6 +276,7 @@ class _RunState:
     min_actual_prefix_steps: int
     min_sampler_actual_prefix_steps: int
     next_step_id: int = 0
+    backend_refill_reported: bool = False
 
 
 @dataclass(slots=True)
@@ -1663,8 +1664,25 @@ class SpectrumH3Runtime:
         step = self._require_step(run_id, step_id)
         old = self._backend_history
         if old.policy != identity:
+            discarded = self.forecaster.history_length
             self._reset_backend_history(step, "numerical backend policy transition")
             self._backend_history = BackendHistory(policy=identity)
+            run = self._run
+            if (
+                discarded and self.config.degree >= 4 and run.policy_steps <= 20
+                and not run.backend_refill_reported and not self._disabled
+                and not self.config.force_actual
+            ):
+                run.backend_refill_reported = True
+                LOG.info(
+                    "Spectrum H3 numerical backend policy transition at outer step %d/%d "
+                    "discarded %d history points in the active lane. Degree %d needs %d "
+                    "compatible actual points for a new fit. Lowering warmup_steps alone "
+                    "cannot reduce this requirement. Consider a lower degree or a stable "
+                    "attention window. Both can change output.",
+                    step.policy_step_id + 1, run.policy_steps, discarded,
+                    self.config.degree, self.config.min_fit_points,
+                )
         if not safe or not self._backend_history.forecast_safe:
             if step.mode == "replay":
                 raise OfflineReplayAbort("unpredictable numerical attention backend")

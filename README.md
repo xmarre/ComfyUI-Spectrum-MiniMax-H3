@@ -455,6 +455,21 @@ Spectrum recognizes Core ComfyUI BSA from its live H3 block/attention chain, set
 
 The optional cold-to-primed history carry checks the active calibration recipe and exact post-cold tensor owners and bytes. A changed recipe takes an actual primed evaluation before rebuilding forecast history. Subsequent forecasting requires accepted receipts and stable route/calibration ownership. Debug preflight logs report `cold_carry_compatible`. Untwist and Flow use live wrapper structure rather than source-hash allowlists. Mixed-grid layout propagation is detected from the installed forwarding helper, preserving legacy carrier-layout semantics. Unknown wrapper structures and invalid receipts remain actual-only.
 
+### Short schedules with native BlockSparseAttention
+
+A dense-to-sparse switch changes the numerical backend. Spectrum discards incompatible history and runs the boundary evaluation exactly. A return to dense attention can cause another reset. The same reset invalidates an active offline smoothing archive, so replay can be skipped.
+
+`warmup_steps` protects the initial solver steps. An ordinary polynomial fit independently needs `degree + 1` compatible actual points in the same history lane. Degree 4 therefore needs five points even with warmup 4. A retained boundary evaluation can count as the first point. If calibration changes again, the fit may have to start over. On schedules of at most 20 outer steps with degree 4 or higher, Spectrum logs the first policy reset that discards active history.
+
+For a 20-step `res_multistep` run, compare these starting points with the same seed, dimensions and sampler settings. The Spectrum node defaults are degree 1, warmup 1 and window 2.0.
+
+| Goal | BSA start / end | Degree | Warmup | Window |
+|---|---|---:|---:|---:|
+| Keep early dense attention and shorten the refill | 0.15 / 0.95 | 2 | 3 | 2.5 |
+| Keep a degree-4 fit and allow sparse attention from the start | 0.00 / 0.95 | 4 | 5 | 2.0 |
+
+ComfyUI maps the percentages to sigma thresholds. Token limits, dense blocks and calibration can still affect routing. Starting sparse can affect early composition. Lowering the degree changes forecast values. Compare actual transformer calls, replay time, video and audio separately. Neither configuration guarantees a specific evaluation count or equivalent output.
+
 ## Model-aware modes
 
 `model_aware_mode` controls additional scheduling/correction logic:
