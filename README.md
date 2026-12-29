@@ -426,6 +426,8 @@ Supported tau configuration is the native default or the exact reviewed closure 
 
 ### ER-SDE compatibility details
 
+Spectrum supports both reviewed native `sample_er_sde` implementations, including the [ComfyUI change that releases the stage-three temporary after its last use](https://github.com/Comfy-Org/ComfyUI/pull/18354). An unrecognized implementation runs through native ER-SDE without Spectrum acceleration. The sampler object, noise source and scaling function must also pass their compatibility checks.
+
 The v0.2.11 path keeps the exact native ER-SDE sampler implementation and RNG stream. Spectrum tracks the native stochastic increment only to maintain state ownership and replay compatibility; it does not disable or rescale ER-SDE noise.
 
 Custom/unreviewed `noise_sampler` or `noise_scaler` implementations fail closed to native behavior where their contract cannot be proven.

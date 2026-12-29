@@ -176,6 +176,11 @@ ER_SDE_NATIVE_SCALER_FREEVARS = {
 ER_SDE_NATIVE_FUNCTION_DIGEST = (
     "55b76bd3a76d44fbd363de39f2ab3ea672c78de9f001f47168b47ec6ff6d2447"
 )
+ER_SDE_NATIVE_FUNCTION_DIGESTS = frozenset({
+    ER_SDE_NATIVE_FUNCTION_DIGEST,
+    # ComfyUI eafa1ba1 releases denoised_u after the stage-three update.
+    "2e476ec9d0750e3682ecac70c128ad1ee65ae73e61a9c05939cc8d98c105e063",
+})
 ER_SDE_DEFAULT_NOISE_SAMPLER_DIGEST = (
     "11cfe81f36f0b43e96c12eff32a4f074f35227a53ca116e837bf268b6383f9ad"
 )
@@ -1962,7 +1967,7 @@ def _er_sde_tracking_contract(sampler: Any) -> tuple[bool, str | None]:
     else:
         if function is not native_sampling.sample_er_sde:
             return False, "sampler function is not native ComfyUI sample_er_sde"
-        if function_ast_digest(function) != ER_SDE_NATIVE_FUNCTION_DIGEST:
+        if function_ast_digest(function) not in ER_SDE_NATIVE_FUNCTION_DIGESTS:
             return False, "native sample_er_sde implementation is not a reviewed revision"
     if type(sampler) is not comfy.samplers.KSAMPLER:
         return False, "ER-SDE sampler object is not native ComfyUI KSAMPLER"
