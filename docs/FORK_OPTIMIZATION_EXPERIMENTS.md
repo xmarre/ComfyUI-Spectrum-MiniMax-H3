@@ -2,7 +2,7 @@
 
 Exact-weight identity/latest holds avoid redundant FP32 accumulation when the
 retained and output dtypes match. The optional streamed FinalLayer chunk budget
-controls the hidden workspace and slab size for audited CPU-history projection.
+controls the hidden workspace and slab size for audited streamed projection.
 
 ## Compatibility and numerical invariants
 
@@ -30,9 +30,10 @@ ComfyUI; Windows example:
 set SPECTRUM_H3_FORECAST_HEAD_CHUNK_MIB=64
 ```
 
-The variable affects only the audited CPU-history streamed FinalLayer path, not
-the forecast scheduler, GPU-resident history, unrecognized FinalLayer fallbacks,
-or any entire-model execution. It is read once at module import/startup.
+The budget applies to both system RAM and VRAM history when the CUDA
+FinalLayer streams its input. A native row limit can reduce the slab size.
+The budget controls the hidden workspace, not total VRAM. The scheduler and
+non-streamed fallback ignore this setting.
 
 ## Matched CUDA benchmark procedure
 
@@ -56,11 +57,3 @@ for each run.
 7. Compare exact outputs or a justified numerical tolerance, and inspect
    decoded video/audio for regressions. Report the measured timings and peaks
    without assuming that larger chunks are necessarily faster.
-
-| Chunk | Head latency, synchronized ms | End-to-end sampler s | Peak CUDA MiB | Actual NFE | Forecast NFE | Fallback count | Output regression |
-|---|---|---|---|---|---|---|
-| 16 MiB | pending CUDA run | pending | pending | pending | pending | pending | pending |
-| 64 MiB | pending CUDA run | pending | pending | pending | pending | pending | pending |
-
-CPU-only test runs do not establish CUDA parity or GPU performance. Use a
-CUDA-equipped workstation or runner for those measurements.

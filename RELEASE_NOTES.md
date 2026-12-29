@@ -1,11 +1,19 @@
-# Unreleased — forecasts on the history device
+# Spectrum MiniMax H3 v0.2.31
 
-With `history_storage=vram`, a forecast is now assembled on the GPU.
-Previously every retained anchor was transferred to system RAM as FP32, combined on the CPU, and the result was transferred back in slabs. The transfer time grew with each retained anchor.
+This patch restores native ER-SDE acceleration on recent ComfyUI revisions and reduces unnecessary memory transfers during forecasting. Existing workflows keep their sampler settings and defaults.
 
-- `history_storage=system_ram` keeps the previous path and its low VRAM use.
-- With `vram`, a forecast temporarily needs VRAM for one additional BF16 target feature. The history itself holds up to `max_history` of them.
-- The forecast weights and the FP32 accumulation are unchanged. CPU and GPU can round the last bit of a BF16 value differently.
+## Sampler compatibility
+
+- **Native ER-SDE (#140)** supports both reviewed implementations, including ComfyUI's earlier release of the stage-three temporary. Unknown implementations still fall back to native sampling. Noise tracking and solver equations are unchanged.
+- **BlockSparseAttention (#139)** logs the first policy reset that discards active history on schedules of up to 20 outer steps with degree 4 or higher. The README explains the fit minimum and gives two starting configurations for short schedules. History checks and scheduling rules remain in effect.
+
+## Forecasting and memory
+
+- **Exact holds (#125, contributed by @Konohamaru04)** copy a single selected anchor directly when the data types match. Weighted forecasts and type conversions retain FP32 accumulation. Direct copies preserve signed zero.
+- **Streamed FinalLayer (#125)** keeps a 16 MiB hidden workspace budget by default. Set `SPECTRUM_H3_FORECAST_HEAD_CHUNK_MIB` to 32, 64 or 128 before startup to test larger slabs. Larger values can increase peak VRAM. A matched GPU timing and media comparison remains outstanding.
+- **VRAM history (#138)** assembles forecasts on the model GPU when it holds the history. This avoids copying retained anchors to the CPU for each forecast. Allow room for one additional target feature. CPU and GPU arithmetic can round differently. System RAM remains the default.
+- **Actual evaluations (#136)** release private capture callbacks on return or error so their tensors can be reclaimed without waiting for cyclic garbage collection.
+- **Model-aware INT8 profiling (#137)** reads only the needed rotation groups from supported tensor-wise INT8 weights, including ConvRot. Other layouts keep the existing fallback.
 
 ---
 
@@ -212,18 +220,6 @@ The same production run confirmed direct VDN API-v3 and Flow mixed-grid routing 
 
 Existing sampler equations, PECE/SEEDS/SA-Solver ownership, Continuum prefix semantics, external-patch exactness rules, generic correction, offline replay policy and the v0.2.25 Comfy Compiler compatibility boundary are unchanged outside numerical-backend history qualification.
 
-## Unreleased — model-aware profile of INT8 weights
-
-The model-aware profile samples 4,096 values of each patched base weight.
-For INT8 weights, including ConvRot, it now dequantizes only the sampled rotation groups instead of the complete weight.
-This shortens the first prompt after a LoRA change on INT8 checkpoints. Forecast decisions keep the same inputs up to floating-point rounding of the sampled values.
-
 ---
 
 Previous release notes through v0.2.25 are preserved verbatim in `docs/RELEASE_NOTES_v0.2.25_AND_EARLIER.md`.
-
-## Unreleased — actual forward lifetime
-
-Spectrum removes its private block callbacks when an actual forward returns or raises.
-This releases callback-owned model inputs without waiting for cyclic garbage collection.
-The caller's replacement table and forecast decisions are unchanged.

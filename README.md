@@ -14,9 +14,16 @@ Spectrum is an **approximate accelerator**. Forecasted steps change the denoisin
 
 ## Forecast memory tuning
 
-The audited CPU-history streamed FinalLayer uses a 16 MiB hidden-slab budget by default. Set `SPECTRUM_H3_FORECAST_HEAD_CHUNK_MIB` to 32, 64 or 128 before starting ComfyUI to experiment with larger slabs. Exact same-dtype single-anchor holds copy retained features directly; weighted forecasts retain FP32 accumulation. See [configuration and benchmark procedure](docs/FORK_OPTIMIZATION_EXPERIMENTS.md) for scope and validation.
+The audited streamed FinalLayer uses a 16 MiB hidden-slab budget by default. Set `SPECTRUM_H3_FORECAST_HEAD_CHUNK_MIB` to 32, 64 or 128 before starting ComfyUI to experiment with larger slabs. Exact same-dtype single-anchor holds copy retained features directly; weighted forecasts retain FP32 accumulation. See [configuration and benchmark procedure](docs/FORK_OPTIMIZATION_EXPERIMENTS.md) for scope and validation.
 
 ## Recent releases
+
+### v0.2.31 — Native ER-SDE compatibility and forecast memory
+
+- Restores Spectrum tracking after ComfyUI began releasing the ER-SDE stage-three temporary earlier.
+- Explains history resets on short, high-degree schedules with changing attention policies.
+- Reduces capture lifetimes and INT8 profiling work. Forecasts can use GPU-resident history directly.
+- Adds direct copies for exact holds and an optional streamed projection budget contributed by @Konohamaru04. Existing defaults are unchanged.
 
 ### v0.2.30 — Native layout and PDD output-head compatibility
 
@@ -603,7 +610,7 @@ Multi-GPU parallel sampling remains native because distributed forecast-row tran
 
 Use `system_ram` for both unless you have VRAM to spare. Large H3 hidden histories can consume multiple GiB at high resolution/duration.
 
-With `vram`, forecasts are also computed on the GPU, and no history crosses the PCIe bus. With `system_ram`, every forecast combines the retained anchors on the CPU, so its time grows with resolution, duration and the number of anchors.
+When the history resides on the model GPU, Spectrum assembles the forecast there. Reserve space for one additional target feature. With system RAM history and a supported streamed FinalLayer, Spectrum assembles the forecast on the CPU. Other FinalLayers use the model device. The hidden-slab budget applies to both history locations when streaming is active.
 
 Core post-run ordering is:
 
