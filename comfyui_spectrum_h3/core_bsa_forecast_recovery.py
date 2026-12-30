@@ -248,6 +248,9 @@ def _prepare(runtime, run_id, step_id, options, layout, model):
     _prove_forecast_carry(runtime, run_id, step_id, audit, identity, safe)
     runtime.prepare_backend_history(run_id, step_id, identity, safe)
 
+    if options.get(history.POLICIES) and not safe:
+        runtime.skip_opaque_storage(run_id, step_id)
+
     prepared = {**options, history.RECEIPTS: []}
     if audit is not None:
         prepared = core_bsa_flow_compat.instrument_actual_options(

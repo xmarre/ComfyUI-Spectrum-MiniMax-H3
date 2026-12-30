@@ -332,3 +332,46 @@ def test_backend_refill_hint_is_scoped_to_short_runs(caplog):
         call(r, Policy("sparse"), 0.9, receipt="sparse")
         assert ("compatible actual points" in caplog.text) == (steps == 20)
         r.end_run(run)
+
+
+def test_opaque_policy_keeps_schedule_without_archiving_targets(monkeypatch):
+    legacy, compact = runtime(), runtime()
+    monkeypatch.setattr(legacy, "skip_opaque_storage", lambda *args: None)
+    policy = Policy(safe=False)
+    for index in range(6):
+        for r in (legacy, compact):
+            call(r, policy, 1.0 - 0.1 * index, want_actual=True)
+        assert compact.stats.current_window == legacy.stats.current_window
+        assert compact._backend_history.opaque_points == legacy.forecaster.history_length
+        assert compact.prediction_history_tensor_bytes == 0
+        assert legacy.prediction_history_tensor_bytes > 0
+    policy.safe = True
+    for t, expected in ((0.4, True), (0.3, True), (0.2, False)):
+        for r in (legacy, compact):
+            call(r, policy, t, want_actual=expected)
+        assert compact._backend_history.opaque_points == 0
+        assert compact.prediction_history_tensor_bytes == legacy.prediction_history_tensor_bytes
+
+
+def test_rejected_receipt_with_known_policy_still_archives():
+    r = runtime()
+    call(r, Policy(), 1.0, receipt="fallback", want_actual=True)
+    assert r.prediction_history_tensor_bytes == 48
+
+
+def test_opaque_rollback_and_cancellation():
+    r = runtime()
+    p = Policy(safe=False)
+    call(r, p, 1.0, want_actual=True)
+    snapshot = r.create_rollback_snapshot()
+    call(r, p, 0.9, want_actual=True)
+    assert r._backend_history.opaque_points == 2
+    r.restore_rollback_snapshot(snapshot)
+    assert r._backend_history.opaque_points == 1
+    decision = r.begin_step(torch.tensor([0.9]))
+    run, step = decision["run_id"], decision["step_id"]
+    prepare(r, run, step, {"attention_backend_history_v1": {"test": p}}, None, None)
+    r.abort_step(run, step)
+    assert r._backend_history.opaque_points == 1
+    call(r, p, 0.9, want_actual=True)
+    assert r._backend_history.opaque_points == 2

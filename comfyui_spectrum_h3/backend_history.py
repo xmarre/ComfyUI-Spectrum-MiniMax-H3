@@ -21,6 +21,7 @@ class BackendHistory:
     policy: object = None
     receipt: object = None
     forecast_safe: bool = False
+    opaque_points: int = 0
 
 
 def _provider_identity(provider, *, layout, options, model):
@@ -174,6 +175,13 @@ def prepare(runtime, run_id, step_id, options, layout, model):
     if runtime._backend_history.policy is None and not _runtime_has_backend_evidence(runtime):
         runtime._backend_history = BackendHistory(policy=identity)
     runtime.prepare_backend_history(run_id, step_id, identity, safe)
+
+    # A missing generic identity is part of the policy tuple. Until it
+    # changes, preflight always forces actual execution. A change discards
+    # all anchors before prediction. A failed receipt alone has no such
+    # guarantee, and audited Core policies can change safety in place.
+    if options.get(POLICIES) and not safe:
+        runtime.skip_opaque_storage(run_id, step_id)
 
     prepared = {**options, RECEIPTS: []}
     if audit is not None:
