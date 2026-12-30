@@ -53,7 +53,7 @@ def call(r, policy, t, receipt="dense", want_actual=None):
         r,
         run,
         step,
-        {"attention_backend_history_v1": {"test": policy}},
+        {} if policy is None else {"attention_backend_history_v1": {"test": policy}},
         None,
         None,
     )
@@ -332,3 +332,138 @@ def test_backend_refill_hint_is_scoped_to_short_runs(caplog):
         call(r, Policy("sparse"), 0.9, receipt="sparse")
         assert ("compatible actual points" in caplog.text) == (steps == 20)
         r.end_run(run)
+
+
+def test_opaque_policy_keeps_schedule_without_archiving_targets(monkeypatch):
+    legacy, compact = runtime(), runtime()
+    monkeypatch.setattr(legacy, "skip_opaque_storage", lambda *args: None)
+    policy = Policy(safe=False)
+    for index in range(6):
+        for r in (legacy, compact):
+            call(r, policy, 1.0 - 0.1 * index, want_actual=True)
+        assert compact.stats.current_window == legacy.stats.current_window
+        assert compact._backend_history.opaque_points == legacy.forecaster.history_length
+        assert compact.prediction_history_tensor_bytes == 0
+        assert legacy.prediction_history_tensor_bytes > 0
+    policy.safe = True
+    for t, expected in ((0.4, True), (0.3, True), (0.2, False)):
+        for r in (legacy, compact):
+            call(r, policy, t, want_actual=expected)
+        assert compact._backend_history.opaque_points == 0
+        assert compact.prediction_history_tensor_bytes == legacy.prediction_history_tensor_bytes
+
+
+def test_rejected_receipt_with_known_policy_still_archives():
+    r = runtime()
+    call(r, Policy(), 1.0, receipt="fallback", want_actual=True)
+    assert r.prediction_history_tensor_bytes == 48
+
+
+def test_opaque_rollback_and_cancellation():
+    r = runtime()
+    p = Policy(safe=False)
+    call(r, p, 1.0, want_actual=True)
+    snapshot = r.create_rollback_snapshot()
+    call(r, p, 0.9, want_actual=True)
+    assert r._backend_history.opaque_points == 2
+    r.restore_rollback_snapshot(snapshot)
+    assert r._backend_history.opaque_points == 1
+    decision = r.begin_step(torch.tensor([0.9]))
+    run, step = decision["run_id"], decision["step_id"]
+    prepare(r, run, step, {"attention_backend_history_v1": {"test": p}}, None, None)
+    r.abort_step(run, step)
+    assert r._backend_history.opaque_points == 1
+    call(r, p, 0.9, want_actual=True)
+    assert r._backend_history.opaque_points == 2
+
+
+def test_offline_capture_keeps_opaque_values():
+    r = runtime()
+    r.begin_offline_capture(total_steps=9, sampler_name="euler")
+    call(r, Policy(safe=False), 1.0, want_actual=True)
+    assert r.prediction_history_tensor_bytes == 48
+    assert len(r._offline_archive.anchors) == 1
+
+
+@pytest.mark.parametrize("rows", [1, 100294, 110128, 198826, 218320, 400000])
+def test_opaque_state_residual_needs_no_target_storage(rows):
+    r = runtime()
+    r.end_run(r.active_run_id)
+    r.start_run(torch.linspace(1, 0, 10), "sa_solver", supported_sampler=True,
+                state_conditioned_residual=True)
+    decision = r.begin_step(torch.tensor([1.0]))
+    run, step = decision["run_id"], decision["step_id"]
+    assert r.active_state_conditioned_residual
+    options, pending = prepare(
+        r, run, step, {"attention_backend_history_v1": {"test": Policy(safe=False)}}, None, None
+    )
+    assert not r.active_state_conditioned_residual
+    target = torch.tensor(1.0, dtype=torch.bfloat16).expand(1, rows, 5376)
+    idx, actual = r.begin_model_call(run, step, topology=(rows,), labels=("video",),
+                                    expected_shape=tuple(target.shape))
+    assert actual
+    observe(r, run, step, options, pending)
+    r.observe_actual(run, step, idx, target)
+    assert r._step.actual_records[0].feature.is_meta
+    r.finalize_step(run, step)
+    assert r.prediction_history_tensor_bytes == 0
+    assert r.stats.actual_transformer_calls == 1
+    assert r._history_labels == ("video",)
+    assert target[0, 0, 0].item() == 1.0
+
+
+@pytest.mark.parametrize("recovery", [False, True])
+@pytest.mark.parametrize("route", ["core_bsa_unreported", "provider_removed"])
+def test_missing_backend_route_uses_metadata_until_policy_changes(monkeypatch, recovery, route):
+    from comfyui_spectrum_h3 import backend_history as history, core_bsa_forecast_recovery as recovery_module
+
+    r = runtime()
+    call(r, Policy(), 1.0, want_actual=True)
+    if recovery:
+        monkeypatch.setitem(call.__globals__, "prepare", recovery_module._prepare)
+    if route == "core_bsa_unreported":
+        monkeypatch.setattr(history, "_preflight", lambda *args: ((route, "unknown"), False, None))
+    call(r, None, 0.9, want_actual=True)
+    assert r._backend_history.policy[0] == route
+    assert r.prediction_history_tensor_bytes == 0
+    assert r._backend_history.opaque_points == 1
+    assert not history.permanently_actual({}, (route,), False, object())
+
+
+@pytest.mark.parametrize("solver", ["euler", "sa_solver"])
+@pytest.mark.parametrize("cold", [False, True])
+def test_opaque_bootstrap_and_rejected_first_receipt(monkeypatch, solver, cold):
+    from comfyui_spectrum_h3.core_bsa_forecast_recovery import _can_defer_bootstrap
+
+    def start():
+        r = SpectrumH3Runtime(SpectrumH3Config(
+            degree=1, warmup_steps=1, bootstrap_first_forecast=True,
+            offline_smoothing_replay=False, tail_actual_steps=0,
+        ))
+        r.start_run(torch.linspace(1, 0, 10), solver, supported_sampler=True,
+                    state_conditioned_residual=solver == "sa_solver")
+        r._core_bsa_bootstrap_entitlement_unused = True
+        return r
+
+    legacy, compact = start(), start()
+    monkeypatch.setattr(legacy, "skip_opaque_storage", lambda *args: None)
+    decisions = []
+    for r in (legacy, compact):
+        def begin(*args, original=r.begin_step, owner=r, **kwargs):
+            result = original(*args, **kwargs)
+            decisions.append((result["actual"], result["reason"], _can_defer_bootstrap(owner, result)))
+            return result
+        monkeypatch.setattr(r, "begin_step", begin)
+    for index in range(5):
+        known = cold and index == 0
+        for r in (legacy, compact):
+            call(r, Policy(safe=known), 1.0 - 0.1 * index,
+                 receipt="fallback" if known else "opaque", want_actual=True)
+        assert decisions[-1] == decisions[-2]
+        assert compact.stats.current_window == legacy.stats.current_window
+        assert compact.prediction_history_tensor_bytes == (48 if known else 0)
+        if not known:
+            assert compact._backend_history.opaque_points == legacy.forecaster.history_length
+            assert compact._backend_history.opaque_last_step == index
+    if cold and solver == "euler":
+        assert decisions[4][2]

@@ -743,3 +743,9 @@ This repository is an independent ComfyUI/MiniMax H3 implementation and integrat
 ## License
 
 GPL-3.0-or-later. See [LICENSE](LICENSE).
+
+### History for unpredictable attention routes
+
+A provider returning no identity through `attention_backend_history_v1` requires an actual call. As long as that identity is missing, a forecast cannot consume the feature. When the identity changes, Spectrum invalidates the old history before prediction. Ordinary single-lane inference therefore keeps only scheduling and validation metadata for those points. This applies to both VRAM and system RAM history. It does not enable continuation forecasting. A known policy with a rejected receipt still retains actual anchors. Offline capture, model-aware modes, residual experiments and independent history lanes retain their existing behavior.
+
+Unreported Core BSA routes and removed providers follow the same rule. An audited route that can become safe without changing identity keeps its features. A newly discovered route can retain its first actual feature until the next preflight changes the identity. Logical points preserve provisional bootstrap decisions, but preflight still forces actual execution for an unpredictable route. The configured history device determines which memory pool benefits.

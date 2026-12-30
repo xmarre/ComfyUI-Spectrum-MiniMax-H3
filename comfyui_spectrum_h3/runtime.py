@@ -234,6 +234,7 @@ class _StepState:
     stage_index: int = 0
     phase: str = "model"
     retain_history: bool = True
+    opaque_anchor: bool = False
     state_residual_mode: bool = False
     bootstrap_forecast: bool = False
     calls: list[_CallState] = field(default_factory=list)
@@ -1398,6 +1399,9 @@ class SpectrumH3Runtime:
         bootstrap_forecast = False
         rollback_replay = False
         consumes_feedback_refresh = False
+        # Keep provisional sampler decisions (including bootstrap) identical
+        # even though opaque points can never supply prediction values.
+        schedule_points = self._backend_history.opaque_points or self.forecaster.history_length
         if self.config.force_actual:
             actual, reason = True, "forced-actual validation mode"
         elif self._disabled:
@@ -1435,7 +1439,7 @@ class SpectrumH3Runtime:
         elif (
             self._run.allow_state_conditioned_bootstrap
             and policy_step_id == 1
-            and self.forecaster.history_length == 1
+            and schedule_points == 1
         ):
             actual, reason = False, "solver-owned one-point bootstrap forecast"
             bootstrap_forecast = True
@@ -1444,11 +1448,12 @@ class SpectrumH3Runtime:
             and not self._run.state_conditioned_residual
             and self.config.degree == 1
             and policy_step_id == 1
-            and self.forecaster.history_length == 1
+            and schedule_points == 1
         ):
             actual, reason = False, "one-point bootstrap forecast"
             bootstrap_forecast = True
-        elif not self.forecaster.ready(self.config.min_fit_points):
+        elif not (self._backend_history.opaque_points >= self.config.min_fit_points
+                  or self.forecaster.ready(self.config.min_fit_points)):
             actual, reason = True, "insufficient actual history"
         else:
             interval = max(1, math.floor(self._current_window))
@@ -1573,6 +1578,8 @@ class SpectrumH3Runtime:
             self.stats.disabled = True
             self.stats.disable_reason = self._disable_reason
         self.forecaster.reset()
+        self._backend_history.opaque_points = 0
+        self._backend_history.opaque_last_step = None
         self._history_topology = None
         self._history_labels = None
         self._rollback_requested = False
@@ -1693,6 +1700,17 @@ class SpectrumH3Runtime:
             step.reason = "numerical backend requires an actual call"
             self.stats.backend_opaque_actual_calls += 1
 
+    def skip_opaque_storage(self, run_id, step_id):
+        step = self._require_step(run_id, step_id)
+        if (
+            step.mode != "actual" or not step.retain_history or step.calls
+            or self._offline_phase is not None or self._residual_experiment_enabled()
+            or self.config.model_aware_mode != "off" or self._run.separate_stage_histories
+        ):
+            return
+        step.opaque_anchor = True
+        step.state_residual_mode = False
+
     def observe_backend_history(self, run_id, step_id, identity, receipts, safe):
         step = self._require_step(run_id, step_id)
         old = self._backend_history
@@ -1703,7 +1721,10 @@ class SpectrumH3Runtime:
             if step.actual_records:
                 step.retain_history = False
                 step.actual_records.clear()
-        self._backend_history = BackendHistory(identity, receipts, safe)
+        points = old.opaque_points if old.receipt == receipts and not safe else 0
+        self._backend_history = BackendHistory(
+            identity, receipts, safe, points, old.opaque_last_step if points else None,
+        )
 
     def begin_model_call(
         self,
@@ -1750,6 +1771,12 @@ class SpectrumH3Runtime:
             raise RuntimeError(
                 f"actual H3 feature shape {tuple(feature.shape)} does not match {call.expected_shape}"
             )
+        if step.opaque_anchor and step.retain_history:
+            # Run normal shape, label and topology checks without owning data.
+            metadata = torch.empty(feature.shape, dtype=feature.dtype, device="meta")
+            step.actual_records.append(_ActualRecord(metadata, call.labels))
+            call.observed_actual = True
+            return
         if not step.retain_history:
             # Exact-only solver phases (currently active PECE corrected-state
             # evaluations) need transaction/accounting identity, not a duplicate
@@ -2758,6 +2785,12 @@ class SpectrumH3Runtime:
             if any(call.used_forecast for call in step.calls):
                 raise RuntimeError("actual solver step retained a forecasted subcall")
             combined = self._aggregate_actual(step) if step.retain_history else None
+            if step.opaque_anchor and combined is not None:
+                history = self._backend_history
+                if not self._disabled:
+                    history.opaque_last_step = step.step_id
+                    history.opaque_points = min(self.config.max_history, history.opaque_points + 1)
+                combined = None
             residual_result = self._aggregate_residual(step)
             if combined is not None and not self._disabled:
                 exact_head_weights: dict[str, torch.Tensor] = {}
@@ -2965,8 +2998,7 @@ class SpectrumH3Runtime:
         return RuntimeRollbackSnapshot(
             next_step_id=self._run.next_step_id,
             forecaster=self.forecaster.snapshot(),
-            backend_history=BackendHistory(self._backend_history.policy, self._backend_history.receipt,
-                                           self._backend_history.forecast_safe),
+            backend_history=replace(self._backend_history),
             history_topology=self._history_topology,
             history_labels=self._history_labels,
             current_window=self._current_window,
@@ -3100,8 +3132,7 @@ class SpectrumH3Runtime:
 
         self._run.next_step_id = snapshot.next_step_id
         self.forecaster.restore(snapshot.forecaster)
-        self._backend_history = BackendHistory(snapshot.backend_history.policy, snapshot.backend_history.receipt,
-                                               snapshot.backend_history.forecast_safe)
+        self._backend_history = replace(snapshot.backend_history)
         self._history_topology = snapshot.history_topology
         self._history_labels = snapshot.history_labels
         self._current_window = snapshot.current_window
