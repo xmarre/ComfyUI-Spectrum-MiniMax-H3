@@ -1,3 +1,7 @@
+## Unreleased
+
+Single-pass inference skips feature storage when a generic attention provider supplies no predictable identity, a provider disappears or Core BSA cannot report a route. The runtime keeps scheduling counts and validates branch metadata. Single-stage VRAM history also retires before backend-forced actual calls when no later forecast can use it, including in model-aware modes. Offline capture, residual experiments and separate history lanes keep their existing storage paths.
+
 # Spectrum MiniMax H3 v0.2.31
 
 This patch restores native ER-SDE acceleration on recent ComfyUI revisions and reduces unnecessary memory transfers during forecasting. Existing workflows keep their sampler settings and defaults.
