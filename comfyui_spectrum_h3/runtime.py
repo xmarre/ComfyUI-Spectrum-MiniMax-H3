@@ -81,6 +81,8 @@ class RuntimeStats:
     actual_transformer_calls: int = 0
     backend_history_resets: int = 0
     backend_opaque_actual_calls: int = 0
+    terminal_history_releases: int = 0
+    terminal_history_released_bytes: int = 0
     forecast_model_calls: int = 0
     forecast_fallbacks: int = 0
     bypassed_steps: int = 0
@@ -1699,9 +1701,43 @@ class SpectrumH3Runtime:
             step.bootstrap_forecast = False
             step.reason = "numerical backend requires an actual call"
             self.stats.backend_opaque_actual_calls += 1
+            self._release_terminal_history(step)
+
+    def _release_terminal_history(self, step, *, permanent=False):
+        """Retire causal anchors before an actual forward with no future consumer."""
+        run = self._run
+        if (
+            step.calls or step.mode != "actual" or self._offline_phase is not None
+            or self._residual_experiment_enabled() or run.separate_stage_histories
+            or run.stage_count != 1 or run.logical_call_topology is not None
+            or self.config.history_storage != "vram"
+        ):
+            return
+        tail = max(self.config.tail_actual_steps, run.min_tail_actual_steps)
+        if run.tail_actual_stage_indices is not None and 0 not in run.tail_actual_stage_indices:
+            tail = 0
+        # A missing identity must either stay opaque or change. In both
+        # cases the next call is actual, including a deferred bootstrap.
+        # A rejected receipt under a known identity can recover immediately.
+        remaining = run.total_steps - step.step_id - 1
+        if remaining > tail + int(permanent):
+            return
+        history = self._backend_history
+        count = self.forecaster.history_length
+        if count:
+            self.stats.terminal_history_releases += 1
+            self.stats.terminal_history_released_bytes += self.forecaster.history_tensor_bytes
+            history.opaque_points = count
+            ids = self.forecaster.latest_anchor_ids(1)
+            history.opaque_last_step = ids[0] if ids else None
+            self.forecaster.reset()
+        if step.retain_history:
+            step.opaque_anchor = True
+            step.state_residual_mode = False
 
     def skip_opaque_storage(self, run_id, step_id):
         step = self._require_step(run_id, step_id)
+        self._release_terminal_history(step, permanent=True)
         if (
             step.mode != "actual" or not step.retain_history or step.calls
             or self._offline_phase is not None or self._residual_experiment_enabled()
