@@ -5,8 +5,8 @@ into a hashable preflight identity, or None when routing cannot be predicted.
 Actual attention providers append hashable receipts before the last block returns.
 Opaque routing is actual-only per call; it never aborts sampling.
 """
-from dataclasses import dataclass
 import logging
+from dataclasses import dataclass
 
 import torch
 
@@ -21,6 +21,18 @@ class BackendHistory:
     policy: object = None
     receipt: object = None
     forecast_safe: bool = False
+    opaque_points: int = 0
+    opaque_last_step: int | None = None
+
+
+def permanently_actual(options, identity, safe, audit):
+    """Only these identities must change before a forecast can become legal."""
+    if safe or audit is not None:
+        return False
+    return bool(options.get(POLICIES)) or (
+        isinstance(identity, tuple) and bool(identity)
+        and identity[0] in ("core_bsa_unreported", "provider_removed")
+    )
 
 
 def _provider_identity(provider, *, layout, options, model):
@@ -174,6 +186,10 @@ def prepare(runtime, run_id, step_id, options, layout, model):
     if runtime._backend_history.policy is None and not _runtime_has_backend_evidence(runtime):
         runtime._backend_history = BackendHistory(policy=identity)
     runtime.prepare_backend_history(run_id, step_id, identity, safe)
+
+    # Receipt rejection alone does not guarantee a policy transition.
+    if permanently_actual(options, identity, safe, audit):
+        runtime.skip_opaque_storage(run_id, step_id)
 
     prepared = {**options, RECEIPTS: []}
     if audit is not None:
