@@ -1,6 +1,6 @@
 ## Unreleased
 
-Single-pass inference skips feature storage when a generic attention provider supplies no predictable identity, a provider disappears or Core BSA cannot report a route. The runtime keeps scheduling counts and validates branch metadata. Single-stage VRAM history also retires before backend-forced actual calls when no later forecast can use it, including in model-aware modes. Offline capture, residual experiments and separate history lanes keep their existing storage paths.
+Single-pass inference skips feature storage when a generic attention provider supplies no predictable identity, a provider disappears or Core BSA cannot report a route. The runtime keeps scheduling counts and validates branch metadata. Single-stage VRAM history also retires before backend-forced actual calls when no later forecast can use it, including in model-aware modes. Predictable attention providers also retire single-stage VRAM history before the final protected actual call. Offline capture, residual experiments and separate history lanes keep their existing storage paths.
 
 # Spectrum MiniMax H3 v0.2.31
 

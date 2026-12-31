@@ -554,3 +554,40 @@ def test_terminal_release_excludes_replay_archive():
         call(r, Policy(safe=False), 1 - i / 6, want_actual=True)
     assert not r.stats.terminal_history_releases
     assert len(r._offline_archive.anchors) == 6
+
+
+@pytest.mark.parametrize("mode", ["off", "schedule", "schedule_confidence", "full"])
+@pytest.mark.parametrize("steps", [6, 10])
+def test_predictable_final_tail_releases_before_forward(monkeypatch, mode, steps):
+    r = _single_pass(mode, 1, steps)
+    reference = _single_pass(mode, 1, steps)
+    monkeypatch.setattr(reference, "_release_terminal_history", lambda *args, **kw: None)
+    policy = Policy()
+    for i in range(steps - 1):
+        t = 1 - i / steps
+        assert call(r, policy, t) == call(reference, policy, t)
+        assert r.prediction_history_tensor_bytes == reference.prediction_history_tensor_bytes
+    retained = r.prediction_history_tensor_bytes
+    assert retained > 0
+    assert not r.stats.terminal_history_releases
+    original = r.begin_model_call
+
+    def checked(*args, **kwargs):
+        assert r.prediction_history_tensor_bytes == 0
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(r, "begin_model_call", checked)
+    call(reference, policy, 1 / steps, want_actual=True)
+    call(r, policy, 1 / steps, want_actual=True)
+    assert r.prediction_history_tensor_bytes == 0
+    assert r.stats.terminal_history_releases == 1
+    assert r.stats.terminal_history_released_bytes == retained
+    assert r.stats.actual_transformer_calls == reference.stats.actual_transformer_calls
+
+
+def test_predictable_endpoint_without_tail_keeps_history():
+    r = _single_pass("full", 0)
+    for i in range(6):
+        call(r, Policy(), 1 - i / 6)
+    assert not r.stats.terminal_history_releases
+    assert r.prediction_history_tensor_bytes > 0

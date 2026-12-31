@@ -1702,8 +1702,12 @@ class SpectrumH3Runtime:
             step.reason = "numerical backend requires an actual call"
             self.stats.backend_opaque_actual_calls += 1
             self._release_terminal_history(step)
+        elif step.step_id == self._run.total_steps - 1:
+            # Even a predictable provider has no consumer after the protected
+            # endpoint. Earlier actual anchors can still feed a forecast.
+            self._release_terminal_history(step, require_tail=True)
 
-    def _release_terminal_history(self, step, *, permanent=False):
+    def _release_terminal_history(self, step, *, permanent=False, require_tail=False):
         """Retire causal anchors before an actual forward with no future consumer."""
         run = self._run
         if (
@@ -1720,7 +1724,7 @@ class SpectrumH3Runtime:
         # cases the next call is actual, including a deferred bootstrap.
         # A rejected receipt under a known identity can recover immediately.
         remaining = run.total_steps - step.step_id - 1
-        if remaining > tail + int(permanent):
+        if (require_tail and remaining >= tail) or remaining > tail + int(permanent):
             return
         history = self._backend_history
         count = self.forecaster.history_length
