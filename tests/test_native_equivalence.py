@@ -579,15 +579,14 @@ def _stored_state_residual(monkeypatch, *, always_copy, edit_row=False):
                 param.copy_(torch.randn_like(param))
     base_x, context, payload = _inputs(PackedLayout)
     if edit_row:
-        # Another wrapper changes one target row after the native embedding.
-        original = model._embed_and_pack
+        # Core embeds the packed state first. Change one target row only there.
+        def edited(_module, _args, output):
+            hook.remove()
+            output = output.clone()
+            output[-1] += 1.0
+            return output
 
-        def edited(*args, **kwargs):
-            hidden = original(*args, **kwargs)
-            hidden[-1] += 1.0
-            return hidden
-
-        monkeypatch.setattr(model, "_embed_and_pack", edited)
+        hook = model.video_patch_proj.register_forward_hook(edited)
     checks = []
     original_check = minimax_h3._state_input_is_reproducible
 
