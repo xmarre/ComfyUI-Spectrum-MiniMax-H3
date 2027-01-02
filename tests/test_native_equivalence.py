@@ -566,3 +566,78 @@ def test_anchor_residual_probe_runs_current_heads_without_marking_actual_as_fore
     assert runtime.stats.residual_measure_seconds >= 0.0
     assert runtime.stats.residual_output_head_seconds >= 0.0
     runtime.end_run(run_id)
+
+def _stored_state_residual(monkeypatch, *, always_copy, edit_row=False):
+    from comfyui_spectrum_h3 import minimax_h3
+
+    _, _, PackedLayout = _native_imports()
+    torch.manual_seed(7)
+    model, _ = _tiny_state_residual_model()
+    with torch.no_grad():
+        for name, param in model.named_parameters():
+            if "patch_proj" in name:
+                param.copy_(torch.randn_like(param))
+    base_x, context, payload = _inputs(PackedLayout)
+    if edit_row:
+        # Another wrapper changes one target row after the native embedding.
+        original = model._embed_and_pack
+
+        def edited(*args, **kwargs):
+            hidden = original(*args, **kwargs)
+            hidden[-1] += 1.0
+            return hidden
+
+        monkeypatch.setattr(model, "_embed_and_pack", edited)
+    checks = []
+    original_check = minimax_h3._state_input_is_reproducible
+
+    def check(*args):
+        checks.append(original_check(*args))
+        return False if always_copy else checks[-1]
+
+    monkeypatch.setattr(minimax_h3, "_state_input_is_reproducible", check)
+    runtime = SpectrumH3Runtime(SpectrumH3Config(
+        degree=1, max_history=4, model_aware_mode="off", warmup_steps=0, tail_actual_steps=0,
+        bootstrap_first_forecast=False, offline_smoothing_replay=False,
+    ))
+    run_id = runtime.start_run(
+        torch.tensor([1.0, 0.7, 0.4, 0.0]), "sample_sa_solver", supported_sampler=True,
+        expected_model_calls=3, state_conditioned_residual=True,
+    )
+    output, decision = _wrapped_call(model, runtime, 1.0, 1000.0, base_x, context, payload)
+    assert decision["actual"]
+    history = runtime.create_rollback_snapshot().forecaster
+    runtime.end_run(run_id)
+    monkeypatch.undo()
+    return output, history, checks
+
+
+@pytest.mark.parametrize("edit_row", [False, True])
+def test_state_residual_recomputes_only_a_native_input_embedding(monkeypatch, edit_row):
+    output, history, checks = _stored_state_residual(monkeypatch, always_copy=False, edit_row=edit_row)
+    expected_output, expected, _ = _stored_state_residual(monkeypatch, always_copy=True, edit_row=edit_row)
+    assert checks == [not edit_row]
+    assert all(torch.equal(a, b) for a, b in zip(output, expected_output, strict=True))
+
+    (stored,), (reference,) = history.history, expected.history
+    assert stored.feature_flat.float().abs().sum() > 0
+    torch.testing.assert_close(stored.feature_flat, reference.feature_flat, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_input_embedding_check_accepts_rounding_and_rejects_edits(monkeypatch, dtype):
+    from comfyui_spectrum_h3 import minimax_h3
+
+    embedded = torch.randn(64, 32).to(dtype)
+    monkeypatch.setattr(
+        minimax_h3, "_state_input_embedding_chunks",
+        lambda *args: ((i, embedded[i:i + 16]) for i in range(0, 64, 16)),
+    )
+    check = minimax_h3._state_input_is_reproducible
+    one_ulp = embedded * (1 + torch.finfo(dtype).eps)
+    assert check(embedded.clone(), None, None, None)
+    assert check(one_ulp, None, None, None)
+    for value in (0.5, float("nan")):
+        edited = embedded.clone()
+        edited[40, 3] += value
+        assert not check(edited, None, None, None)

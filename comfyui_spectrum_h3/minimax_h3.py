@@ -157,20 +157,8 @@ def _padded_shape(shape: tuple[int, ...], patch_size: tuple[int, int, int]) -> t
     )
 
 
-def _apply_exact_state_input_embedding_(
-    target: torch.Tensor,
-    inner: Any,
-    video_x: torch.Tensor,
-    audio_x: torch.Tensor,
-    *,
-    scale: float,
-) -> torch.Tensor:
-    """Add/subtract H3's exact target input embedding without running transformer blocks."""
-    if target.ndim != 3 or target.shape[0] != 1:
-        raise ValueError("state-conditioned residual target must be a batch-one [1, rows, hidden] tensor")
-    if target.shape[-1] != int(inner.hidden_size):
-        raise ValueError("state-conditioned residual target hidden width does not match native H3")
-
+def _state_input_embedding_chunks(compact, inner, video_x, audio_x):
+    """Yield ``(start, embedding)`` of H3's target input in bounded row chunks."""
     module = _native_module(inner)
     common_dit = importlib.import_module("comfy.ldm.common_dit")
     padded_video = common_dit.pad_to_patch_size(video_x, tuple(inner.patch_size))
@@ -182,7 +170,6 @@ def _apply_exact_state_input_embedding_(
     if audio_rows.ndim != 2 or video_rows.ndim != 2:
         raise ValueError("native H3 patch helpers returned an unexpected row layout")
 
-    compact = target[0]
     total_rows = int(audio_rows.shape[0] + video_rows.shape[0])
     if compact.shape[0] != total_rows:
         raise ValueError(
@@ -204,9 +191,45 @@ def _apply_exact_state_input_embedding_(
         for start in range(0, count, rows_per_chunk):
             stop = min(count, start + rows_per_chunk)
             embedded = projection(rows[start:stop]).to(compact.dtype)
-            compact[offset + start : offset + stop].add_(embedded, alpha=float(scale))
+            yield offset + start, embedded
         offset += count
+
+
+def _apply_exact_state_input_embedding_(
+    target: torch.Tensor,
+    inner: Any,
+    video_x: torch.Tensor,
+    audio_x: torch.Tensor,
+    *,
+    scale: float,
+) -> torch.Tensor:
+    """Add/subtract H3's exact target input embedding without running transformer blocks."""
+    if target.ndim != 3 or target.shape[0] != 1:
+        raise ValueError("state-conditioned residual target must be a batch-one [1, rows, hidden] tensor")
+    if target.shape[-1] != int(inner.hidden_size):
+        raise ValueError("state-conditioned residual target hidden width does not match native H3")
+
+    compact = target[0]
+    for start, embedded in _state_input_embedding_chunks(compact, inner, video_x, audio_x):
+        compact[start : start + embedded.shape[0]].add_(embedded, alpha=float(scale))
     return target
+
+
+def _state_input_is_reproducible(hidden, inner, video_x, audio_x) -> bool:
+    """True when the first block's target rows are the native input embedding.
+
+    The projection runs in chunks here and in one batch in Core, so an element may
+    differ by rounding. Any replaced or edited row must be rejected.
+    """
+    eps = 2.0 * torch.finfo(hidden.dtype).eps
+    mismatch = torch.zeros((), dtype=torch.bool, device=hidden.device)
+    for start, embedded in _state_input_embedding_chunks(hidden, inner, video_x, audio_x):
+        expected = embedded.float()
+        error = (hidden[start : start + embedded.shape[0]].float() - expected).abs_()
+        magnitude = expected.abs()
+        bound = magnitude.amax(dim=-1, keepdim=True).mul_(1.0e-5).add(magnitude, alpha=eps)
+        mismatch |= ~(error <= bound).all()  # a NaN row is a mismatch
+    return not bool(mismatch)
 
 
 def _callable_accepts_keyword(callable_obj, name):
@@ -529,9 +552,19 @@ def _execute_actual(
                 raise RuntimeError(
                     "initial MiniMax H3 hidden feature is incompatible with state-conditioned residual forecasting"
                 )
-            state_input_target = hidden[aa:vb].detach().clone(
-                memory_format=torch.contiguous_format
-            )
+            # A copy of the input would stay resident through every block. The last
+            # block can subtract the recomputed embedding, which is also what a
+            # forecast adds. Copy only rows that the embedding does not reproduce.
+            target = hidden[aa:vb].detach()
+            try:
+                reproducible = _state_input_is_reproducible(target, inner, x[0], x[1])
+            except torch.cuda.OutOfMemoryError:
+                raise
+            except (AttributeError, RuntimeError, TypeError, ValueError):
+                reproducible = False
+            if not reproducible:
+                state_input_target = target.clone(memory_format=torch.contiguous_format)
+            del target
             return (
                 existing_first(args, replacement_context)
                 if existing_first is not None
@@ -568,7 +601,7 @@ def _execute_actual(
         if runtime.active_state_conditioned_residual:
             try:
                 if state_input_target is None:
-                    # This only applies to an unexpected one-block native contract.
+                    # The target input is the native embedding of this call's state.
                     history_target = target.detach().clone(
                         memory_format=torch.contiguous_format
                     )
