@@ -591,3 +591,72 @@ def test_predictable_endpoint_without_tail_keeps_history():
         call(r, Policy(), 1 - i / 6)
     assert not r.stats.terminal_history_releases
     assert r.prediction_history_tensor_bytes > 0
+
+
+def _sa_solver(options, steps, mode="full", state=False):
+    from types import SimpleNamespace
+
+    from test_model_aware import _profile
+
+    from comfyui_spectrum_h3.model_aware import ProfileLookup
+    from comfyui_spectrum_h3.sampling import _sa_solver_call_topology
+
+    sigmas = torch.linspace(1, 0, steps + 1)
+    sampler = SimpleNamespace(
+        sampler_function=SimpleNamespace(__name__="sample_sa_solver"), extra_options=options,
+    )
+    topology = _sa_solver_call_topology(sampler, sigmas)
+    pece = len(topology) > steps
+    r = SpectrumH3Runtime(SpectrumH3Config(
+        history_storage="vram", model_aware_mode=mode, tail_actual_steps=1,
+        offline_smoothing_replay=False, bootstrap_first_forecast=True,
+    ))
+    r.set_model_profile(ProfileLookup(_profile(), False, 0.0))
+    r.start_run(
+        sigmas, "sa_solver", supported_sampler=True, expected_model_calls=len(topology),
+        logical_call_topology=topology, stage_count=2 if pece else 1,
+        state_conditioned_residual=state or pece,
+        separate_stage_histories=False if pece else None,
+        history_stage_indices=(0, 1) if pece else None,
+        tail_actual_stage_indices=(1,) if pece else None,
+        model_aware_can_force_actual=not (state or pece),
+    )
+    return r, topology
+
+
+@pytest.mark.parametrize("mode", ["off", "full"])
+@pytest.mark.parametrize("state", [False, True])
+@pytest.mark.parametrize("safe", [False, True])
+def test_single_evaluation_sa_solver_releases_terminal_history(monkeypatch, mode, state, safe):
+    steps = 6
+    r, topology = _sa_solver({}, steps, mode, state)
+    reference, _ = _sa_solver({}, steps, mode, state)
+    assert len(topology) == steps
+    monkeypatch.setattr(reference, "_release_terminal_history", lambda *args, **kw: None)
+    for i in range(steps - 1):
+        for owner in (r, reference):
+            # A rejected receipt under a recoverable identity still stores anchors.
+            call(owner, Policy(), 1 - i / steps, receipt="dense" if safe else "fallback")
+    assert reference.prediction_history_tensor_bytes > 0
+    original = r.begin_model_call
+
+    def checked(*args, **kwargs):
+        assert r.prediction_history_tensor_bytes == 0
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(r, "begin_model_call", checked)
+    for owner in (r, reference):
+        call(owner, Policy(), 1 / steps, receipt="dense" if safe else "fallback", want_actual=True)
+    assert r.prediction_history_tensor_bytes == 0
+    assert r.stats.terminal_history_releases == 1
+    assert r.stats.actual_transformer_calls == reference.stats.actual_transformer_calls
+    assert r.stats.forecast_model_calls == reference.stats.forecast_model_calls
+
+
+def test_active_pece_keeps_its_multistage_history():
+    r, topology = _sa_solver({"use_pece": True}, 4)
+    assert len(topology) == 7
+    for descriptor in topology:
+        call(r, Policy(), 1 - descriptor.outer_step / 4)
+    assert not r.stats.terminal_history_releases
+    assert r.prediction_history_tensor_bytes > 0

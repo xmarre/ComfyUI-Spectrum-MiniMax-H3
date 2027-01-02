@@ -282,6 +282,16 @@ class _RunState:
     backend_refill_reported: bool = False
 
 
+def _one_call_per_step(run: _RunState) -> bool:
+    """A published call topology can still describe a single-evaluation solver."""
+    topology = run.logical_call_topology
+    return topology is None or (
+        run.history_step_ids is None
+        and len(topology) == run.total_steps == run.policy_steps
+        and all(call.outer_step == index for index, call in enumerate(topology))
+    )
+
+
 @dataclass(slots=True)
 class RuntimeRollbackSnapshot:
     next_step_id: int
@@ -1713,7 +1723,7 @@ class SpectrumH3Runtime:
         if (
             step.calls or step.mode != "actual" or self._offline_phase is not None
             or self._residual_experiment_enabled() or run.separate_stage_histories
-            or run.stage_count != 1 or run.logical_call_topology is not None
+            or run.stage_count != 1 or not _one_call_per_step(run)
             or self.config.history_storage != "vram"
         ):
             return
