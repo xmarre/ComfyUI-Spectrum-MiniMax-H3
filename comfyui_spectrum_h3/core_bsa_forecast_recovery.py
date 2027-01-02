@@ -15,9 +15,9 @@ support it.
 """
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from functools import wraps
-import logging
 from typing import Any
 
 import torch
@@ -248,6 +248,9 @@ def _prepare(runtime, run_id, step_id, options, layout, model):
     _prove_forecast_carry(runtime, run_id, step_id, audit, identity, safe)
     runtime.prepare_backend_history(run_id, step_id, identity, safe)
 
+    if history.permanently_actual(options, identity, safe, audit):
+        runtime.skip_opaque_storage(run_id, step_id)
+
     prepared = {**options, history.RECEIPTS: []}
     if audit is not None:
         prepared = core_bsa_flow_compat.instrument_actual_options(
@@ -291,12 +294,19 @@ def _can_defer_bootstrap(runtime, decision) -> bool:
         or run.state_conditioned_residual
         or run.separate_stage_histories
         or runtime.offline_phase is not None
-        or runtime.forecaster.history_length != 1
         or runtime._last_completed_mode != "actual"
         or runtime._last_completed_step_id != step.step_id - 1
     ):
         return False
-    return runtime.forecaster.latest_anchor_ids(1) == (runtime._last_completed_step_id,)
+    history = runtime._backend_history
+    if history.opaque_points:
+        # Preserve the provisional decision only. Preflight still forces an
+        # actual call or invalidates history on an identity change.
+        return history.opaque_points == 1 and history.opaque_last_step == runtime._last_completed_step_id
+    return (
+        runtime.forecaster.history_length == 1
+        and runtime.forecaster.latest_anchor_ids(1) == (runtime._last_completed_step_id,)
+    )
 
 
 def install_core_bsa_forecast_recovery() -> None:
